@@ -23,6 +23,8 @@ final class AppStore: ObservableObject {
     @Published var roomBoundaries = [Boundary]()
     @Published var roomsReady = false
     @Published var roomsError: String?
+    @Published var startingRoomName: String?
+    private var roomStartSent = false
     @Published var notice: String?
     @Published var connectionMessage: String?
     @Published var pending: String?
@@ -637,10 +639,19 @@ final class AppStore: ObservableObject {
     func perform(_ action: RobotAction, map: FloorMap? = nil, zones: Set<String> = []) {
         guard canControl, let robot, let api else { return }
         let token = robotSession
-        pending = action == .returnToBase ? "Checking return to base…" : "Checking robot…"
+        let roomStart = action == .start && map != nil && !zones.isEmpty
+        roomStartSent = false
+        if roomStart {
+            let known = roomBoundaries.filter { $0.isRoom && zones.contains($0.id) }
+            startingRoomName = RoomStart.displayName(for: known)
+            pending = RoomStart.progress(roomName: startingRoomName ?? "Room")
+        } else {
+            startingRoomName = nil
+            pending = action == .returnToBase ? "Checking return to base…" : "Checking robot…"
+        }
         notice = nil
         commandTask = Task {
-            defer { if token == robotSession { pending = nil } }
+            defer { if token == robotSession { pending = nil; startingRoomName = nil; roomStartSent = false } }
             do {
                 let fresh = try await api.state(robot)
                 try assertCurrent(token)
@@ -660,6 +671,8 @@ final class AppStore: ObservableObject {
                     try await api.command(robot, payload: RobotCommand.build(.returnToBase, generation: robot.type))
                     try await waitFor(robot, api: api, token: token, seconds: 120) { $0.docked }
                     notice = "The robot is on the base."
+                } else if roomStart, let map {
+                    try await startRoom(map, zones: zones, robot: robot, api: api, token: token, fresh: fresh)
                 } else {
                     guard fresh.commands.contains(action) else { throw ClientError.message("That action isn’t available right now. Refresh the robot’s status and try again.") }
                     var cleaningMapID = map?.id
@@ -667,12 +680,6 @@ final class AppStore: ObservableObject {
                         // Use the active floorplan so its uploaded no-go areas apply to house cleaning.
                         let floors = try await api.maps(robot)
                         cleaningMapID = floors.first(where: { $0.promoted == true })?.id
-                    }
-                    if let map {
-                        let floors = try await api.maps(robot)
-                        guard floors.contains(where: { $0.id == map.id && $0.canClean(generation: robot.type) }), fresh.docked, !zones.isEmpty else { throw ClientError.message("Room cleaning needs a ready map, selected rooms and a robot on its base.") }
-                        let boundaries = try await api.boundaries(robot, map: map)
-                        guard zones.isSubset(of: Set(boundaries.filter(\.isRoom).map(\.id))) else { throw ClientError.message("These rooms have changed. Refresh the map and select them again.") }
                     }
                     try assertCurrent(token)
                     pending = "Sending request…"
@@ -692,13 +699,58 @@ final class AppStore: ObservableObject {
             } catch is CancellationError { }
             catch {
                 if token == robotSession {
-                    requiresReconciliation = true
-                    notice = error.localizedDescription + " No action will be sent again automatically."
-                    // Reconcile ambiguous responses; never repeat a motion command.
-                    await refresh()
+                    if roomStartSent, let name = startingRoomName {
+                        requiresReconciliation = true
+                        let outcome = RoomStart.unconfirmed(roomName: name)
+                        // The command was already sent. Refresh the status and never send it again.
+                        await refresh()
+                        if token == robotSession { notice = outcome }
+                    } else if roomStart {
+                        let reason = error.localizedDescription
+                        await refresh()
+                        if token == robotSession { notice = reason }
+                    } else {
+                        requiresReconciliation = true
+                        notice = error.localizedDescription + " No action will be sent again automatically."
+                        await refresh()
+                    }
                 }
             }
         }
+    }
+    private func startRoom(_ map: FloorMap, zones: Set<String>, robot: Robot, api: VacuulaAPI, token: UUID, fresh: RobotState) async throws {
+        let floors = try await api.maps(robot)
+        try assertCurrent(token)
+        guard floors.contains(where: { $0.id == map.id && $0.canClean(generation: robot.type) }) else {
+            notice = RoomStart.mapInactive(roomName: startingRoomName ?? "Room")
+            return
+        }
+        let boundaries = try await api.boundaries(robot, map: map)
+        try assertCurrent(token)
+        roomBoundaries = boundaries
+        roomsError = nil
+        roomsReady = true
+        let chosen = boundaries.filter { $0.isRoom && zones.contains($0.id) }
+        if !chosen.isEmpty { startingRoomName = RoomStart.displayName(for: chosen) }
+        let name = startingRoomName ?? "Room"
+        pending = RoomStart.progress(roomName: name)
+        let stillValid = !zones.isEmpty && zones.isSubset(of: Set(boundaries.filter(\.isRoom).map(\.id)))
+        if let refusal = RoomStart.refusal(docked: fresh.docked, startAvailable: fresh.commands.contains(.start), roomStillValid: stillValid) {
+            notice = refusal.explanation(roomName: name)
+            return
+        }
+        try assertCurrent(token)
+        roomStartSent = true
+        try await api.command(robot, payload: RobotCommand.build(.start, generation: robot.type, mode: mode, gentle: gentle, mapID: map.id, zoneIDs: zones.sorted()))
+        try assertCurrent(token)
+        do {
+            try await waitFor(robot, api: api, token: token, seconds: 15) { $0.state == "busy" }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw UnconfirmedRoomStart()
+        }
+        notice = RoomStart.started(roomName: name)
     }
     private func assertCurrent(_ token: UUID) throws {
         try Task.checkCancellation()

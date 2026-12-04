@@ -1,6 +1,6 @@
 # VAC-4 — Capisco se quella stanza è davvero partita
 
-Status: ready  
+Status: done  
 Branch: `story/VAC-4-confirm-room-clean-started`  
 Dipende da: VAC-3
 

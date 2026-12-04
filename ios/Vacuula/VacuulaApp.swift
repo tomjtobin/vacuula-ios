@@ -176,6 +176,7 @@ struct ConnectionView: View {
 struct RobotView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var choosingClean = false
     var body: some View {
         GeometryReader { geometry in
             let compact = geometry.size.height < 740 && !dynamicTypeSize.isAccessibilitySize
@@ -222,6 +223,7 @@ struct RobotView: View {
                                 }
                                 if let pending = store.pending {
                                     ProgressView(pending).font(.subheadline)
+                                        .accessibilityIdentifier(store.startingRoomName == nil ? "robot-pending" : "starting-room")
                                 } else if robot.connected && !store.isFresh {
                                     Label("Refresh to check the latest status", systemImage: "arrow.clockwise")
                                         .font(.footnote).foregroundStyle(.secondary)
@@ -245,7 +247,10 @@ struct RobotView: View {
                                 } else if state.commands.contains(.resume) {
                                     primary("Resume cleaning", symbol: "play.fill", action: .resume)
                                 } else {
-                                    primary("Start cleaning", symbol: "play.fill", action: .start)
+                                    CleaningActionButton(title: "Start cleaning", symbol: "play.fill",
+                                                         enabled: store.canControl && store.state?.commands.contains(.start) == true) {
+                                        choosingClean = true
+                                    }
                                 }
                                 if state.commands.contains(.stop) {
                                     Button(role: .destructive) { store.perform(.stop) } label: { Label("Stop cleaning", systemImage: "stop.fill").frame(maxWidth: .infinity, minHeight: 44) }
@@ -270,7 +275,6 @@ struct RobotView: View {
                             Toggle("Gentle navigation", isOn: $store.gentle)
                                 .accessibilityIdentifier("gentle-navigation")
                         }.disabled(store.pending != nil)
-                        if robot.connected { RoomCleanSection() }
                     } else {
                         Section { Text("Controls for this robot model aren’t available in this version.") }
                     }
@@ -297,6 +301,7 @@ struct RobotView: View {
         .onAppear { Task { await store.refreshHistory() } }
         .onChange(of: store.selectedID) { _, _ in Task { await store.refreshHistory() } }
         .refreshable { await store.refreshInventory(); await store.refresh(); await store.refreshHistory() }
+        .sheet(isPresented: $choosingClean) { StartCleaningSheet() }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 if let route = store.activeRoute, !store.demo {

@@ -31,9 +31,9 @@ struct RoomsView: View {
     }
 }
 
-struct RoomCleanSection: View {
+struct StartCleaningSheet: View {
     @EnvironmentObject private var store: AppStore
-    @State private var selectedRoom = ""
+    @Environment(\.dismiss) private var dismiss
 
     private var rooms: [Boundary] { store.cleanableRooms }
     private var waiting: Bool { !store.roomsReady && store.roomsError == nil && rooms.isEmpty }
@@ -41,56 +41,68 @@ struct RoomCleanSection: View {
         guard !waiting, store.roomsError == nil else { return nil }
         return RoomCleanReadiness.block(hasActiveMap: store.activeMap != nil, roomCount: rooms.count, docked: store.state?.docked == true, activity: store.roomCleanActivity)
     }
-    private var offersChoice: Bool {
-        guard !waiting, store.roomsError == nil else { return false }
-        guard let block else { return true }
-        return block.offersRoomChoice
-    }
-    private var canStart: Bool {
-        offersChoice && block == nil && !selectedRoom.isEmpty && store.canControl && store.state?.commands.contains(.start) == true
-    }
+    private var roomChoiceEnabled: Bool { block == nil && store.activeMap != nil && store.canControl }
 
     var body: some View {
-        Section {
-            if waiting {
-                ProgressView("Loading rooms…")
-            } else if offersChoice {
-                Picker("Room", selection: $selectedRoom) {
-                    Text("Choose a room").tag("")
-                    ForEach(rooms) { room in
-                        Text(room.name.isEmpty ? "Unnamed room" : room.name).tag(room.id)
+        NavigationStack {
+            List {
+                Section {
+                    Button {
+                        dismiss()
+                        store.perform(.start)
+                    } label: {
+                        Label("Entire map", systemImage: "map")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(minHeight: 44)
+                    }
+                    .disabled(!store.canControl || store.state?.commands.contains(.start) != true)
+                    .accessibilityIdentifier("clean-entire-map")
+                } footer: {
+                    Text("Cleans the whole floor. Power and navigation come from Cleaning options.")
+                }
+                Section {
+                    if waiting {
+                        ProgressView("Loading rooms…")
+                    } else if let error = store.roomsError {
+                        Text(error).foregroundStyle(.secondary)
+                    } else if rooms.isEmpty || block == .mapInactive || block == .noRooms {
+                        Text(block?.explanation ?? "No rooms configured. Add cleaning zones in the web app.")
+                            .foregroundStyle(.secondary)
+                        if !store.demo, let url = store.server?.origin.appendingPathComponent("web/map") {
+                            Link("Configure rooms in web app", destination: url)
+                        }
+                    } else {
+                        ForEach(rooms) { room in
+                            Button {
+                                guard let map = store.activeMap else { return }
+                                dismiss()
+                                store.perform(.start, map: map, zones: [room.id])
+                            } label: {
+                                Label(room.name.isEmpty ? "Unnamed room" : room.name, systemImage: "square.dashed")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .frame(minHeight: 44)
+                            }
+                            .disabled(!roomChoiceEnabled)
+                            .accessibilityIdentifier("clean-room.\(room.id)")
+                        }
+                    }
+                } header: { Text("One room") } footer: {
+                    if let block, rooms.isEmpty == false, block != .mapInactive, block != .noRooms {
+                        Text(block.explanation)
+                    } else if !rooms.isEmpty && block == nil {
+                        Text("Only that room is cleaned.")
                     }
                 }
-                .pickerStyle(.menu)
-                .disabled(store.pending != nil)
-                .accessibilityIdentifier("robot-room-picker")
-                Button {
-                    guard let map = store.activeMap, !selectedRoom.isEmpty else { return }
-                    store.perform(.start, map: map, zones: [selectedRoom])
-                } label: {
-                    Label("Clean", systemImage: "play.fill")
-                        .frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .navigationTitle("Start cleaning")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(!canStart)
-                .accessibilityIdentifier("clean-room")
             }
-            if !waiting, store.roomsError == nil, block == .noRooms || block == .mapInactive, !store.demo,
-               let url = store.server?.origin.appendingPathComponent("web/map") {
-                Link("Configure rooms in web app", destination: url)
-            }
-        } header: { Text("Room") } footer: { Text(message) }
-        .onChange(of: rooms.map(\.id)) { _, ids in
-            if !ids.contains(selectedRoom) { selectedRoom = "" }
         }
-    }
-
-    private var message: String {
-        if waiting { return "Rooms come from the active map." }
-        if let error = store.roomsError { return error }
-        if let block { return block.explanation }
-        if store.state?.commands.contains(.start) != true { return "The robot isn’t ready to start a room clean." }
-        return "Choose one room. Only that room is cleaned. Power and navigation come from Cleaning options."
+        .presentationDetents([.medium, .large])
     }
 }
 
