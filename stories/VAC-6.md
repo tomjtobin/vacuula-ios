@@ -1,6 +1,6 @@
 # VAC-6 — Modifico anche cosa pulisce uno schedule già salvato
 
-Status: ready  
+Status: done  
 Branch: `story/VAC-6-edit-schedule-cleaning-options`
 
 ## Storia

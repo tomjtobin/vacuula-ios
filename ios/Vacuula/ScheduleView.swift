@@ -305,6 +305,23 @@ struct ScheduleEditor: View {
     @Environment(\.dismiss) private var dismiss
     var original: CleaningSchedule? = nil
     @State private var time = Calendar.current.date(from: DateComponents(year: 2001, month: 1, day: 1, hour: 9))!
+
+    init(original: CleaningSchedule? = nil) {
+        self.original = original
+        guard let original else { return }
+        let plan = original.cleaningPlan
+        _mode = State(initialValue: plan.mode)
+        _gentle = State(initialValue: plan.gentle)
+        _enabled = State(initialValue: original.enabled)
+        _days = State(initialValue: Set(original.days))
+        _mapID = State(initialValue: plan.mapID ?? "")
+        _zones = State(initialValue: Set(plan.zoneIDs))
+        _pendingZones = State(initialValue: Set(plan.zoneIDs))
+        let parts = original.time.split(separator: ":").compactMap { Int($0) }
+        if parts.count == 2, let value = Calendar.current.date(from: DateComponents(year: 2001, month: 1, day: 1, hour: parts[0], minute: parts[1])) {
+            _time = State(initialValue: value)
+        }
+    }
     @State private var days = Set<ScheduleDay>()
     @State private var enabled = true
     @State private var mode = "eco"
@@ -313,6 +330,7 @@ struct ScheduleEditor: View {
     @State private var mapID = ""
     @State private var rooms = [Boundary]()
     @State private var zones = Set<String>()
+    @State private var pendingZones = Set<String>()
     @State private var mapsReady = false
     @State private var roomsLoading = false
     @State private var roomsError: String?
@@ -341,34 +359,47 @@ struct ScheduleEditor: View {
                     .accessibilityValue(days.contains(day) ? "Selected" : "Not selected")
                 }
             }
-            if original == nil {
-                Section {
-                    Picker("Power", selection: $mode) { Text("Eco").tag("eco"); Text("Turbo").tag("turbo") }
-                    Toggle("Gentle navigation", isOn: $gentle)
-                    if !mapsReady { ProgressView("Loading saved maps…") }
-                    else {
-                        Picker("Saved map", selection: $mapID) {
-                            Text("Without a map").tag("")
-                            ForEach(floors) { floor in Text(floor.displayName).tag(floor.id) }
-                        }
-                    }
-                } header: { Text("Cleaning options") } footer: { Text(mapID.isEmpty ? "Cleaning without a saved map cannot use saved no-go areas or rooms." : "Saved no-go areas are applied. Leave all rooms unselected to clean the whole floor.") }
-                if !mapID.isEmpty {
-                    Section("Rooms") {
-                        if roomsLoading { ProgressView("Loading rooms…") }
-                        else if let roomsError { Text(roomsError).foregroundStyle(.secondary) }
-                        else if rooms.isEmpty { Text("No cleaning zones configured. The whole floor will be cleaned.").foregroundStyle(.secondary) }
-                        else {
-                            ForEach(rooms) { room in
-                                Toggle(room.name, isOn: Binding(get: { zones.contains(room.id) }, set: { selected in
-                                    if selected { zones.insert(room.id) } else { zones.remove(room.id) }
-                                }))
-                            }
-                        }
+            Section {
+                Picker("Power", selection: $mode) {
+                    Text("Eco").tag("eco")
+                    Text("Turbo").tag("turbo")
+                    if mode != "eco" && mode != "turbo" { Text(mode.capitalized).tag(mode) }
+                }
+                Toggle("Gentle navigation", isOn: $gentle)
+                if !mapsReady { ProgressView("Loading saved maps…") }
+                else {
+                    Picker("Saved map", selection: $mapID) {
+                        Text("Without a map").tag("")
+                        ForEach(floors) { floor in Text(floor.displayName).tag(floor.id) }
+                        if !mapID.isEmpty, !floors.contains(where: { $0.id == mapID }) { Text("Saved map").tag(mapID) }
                     }
                 }
-            } else {
-                Section { Text("This edit keeps the schedule’s existing map, rooms, power and navigation settings. To change those options, create a replacement schedule.").foregroundStyle(.secondary) }
+            } header: { Text("Cleaning options") } footer: {
+                if !mapID.isEmpty, mapsReady, !floors.contains(where: { $0.id == mapID }) {
+                    Text(ScheduleCleaningCheck.missingMap)
+                } else {
+                    Text(mapID.isEmpty ? "Cleaning without a saved map cannot use saved no-go areas or rooms." : "Saved no-go areas are applied. Leave all rooms unselected to clean the whole floor.")
+                }
+            }
+            if !mapID.isEmpty {
+                Section("Rooms") {
+                    if roomsLoading { ProgressView("Loading rooms…") }
+                    else if let roomsError { Text(roomsError).foregroundStyle(.secondary) }
+                    else if rooms.isEmpty && missingZones.isEmpty { Text("No cleaning zones configured. The whole floor will be cleaned.").foregroundStyle(.secondary) }
+                    else {
+                        ForEach(rooms) { room in
+                            Toggle(room.name.isEmpty ? "Unnamed room" : room.name, isOn: Binding(get: { zones.contains(room.id) }, set: { selected in
+                                if selected { zones.insert(room.id) } else { zones.remove(room.id) }
+                            }))
+                        }
+                        ForEach(missingZones, id: \.self) { id in
+                            Toggle("Saved room", isOn: Binding(get: { zones.contains(id) }, set: { selected in
+                                if selected { zones.insert(id) } else { zones.remove(id) }
+                            }))
+                        }
+                        if !missingZones.isEmpty { Text(ScheduleCleaningCheck.missingRoom).foregroundStyle(.secondary) }
+                    }
+                }
             }
             if let error { Section { Text(error).foregroundStyle(.red) } }
             if let error = store.scheduleError { Section { Text(error).foregroundStyle(.secondary) } }
@@ -395,37 +426,61 @@ struct ScheduleEditor: View {
                 days = Set(original.days); enabled = original.enabled
                 let parts = original.time.split(separator: ":").compactMap { Int($0) }
                 if parts.count == 2, let value = Calendar.current.date(from: DateComponents(year: 2001, month: 1, day: 1, hour: parts[0], minute: parts[1])) { time = value }
-                mapsReady = true
+                let plan = original.cleaningPlan
+                mode = plan.mode; gentle = plan.gentle
+                pendingZones = Set(plan.zoneIDs)
+                mapID = plan.mapID ?? ""
             } else {
                 mode = store.mode; gentle = store.gentle
-                if store.demo {
-                    floors = store.maps
-                    mapID = floors.first?.id ?? ""; mapsReady = true
-                    return
-                }
-                guard let api = store.api, let robot = store.robot else { return }
-                do {
-                    floors = try await api.maps(robot).filter { $0.canClean(generation: robot.type) }
-                    mapID = floors.first?.id ?? ""; mapsReady = true
-                } catch { self.error = "Couldn’t load maps. Close this form and try again. " + error.localizedDescription }
             }
+            if store.demo {
+                floors = store.maps.filter { $0.canClean(generation: store.robot?.type ?? "neato.gen4") }
+                if original == nil { mapID = floors.first?.id ?? "" }
+                mapsReady = true
+                return
+            }
+            guard let api = store.api, let robot = store.robot else { mapsReady = true; return }
+            do {
+                floors = try await api.maps(robot).filter { $0.canClean(generation: robot.type) }
+                if original == nil { mapID = floors.first?.id ?? "" }
+                mapsReady = true
+            } catch { self.error = "Couldn’t load maps. Close this form and try again. " + error.localizedDescription; mapsReady = true }
         }
-        .task(id: mapID) { await loadRooms() }
+        .task(id: mapID + "|" + floors.map(\.id).sorted().joined(separator: ",") + (mapsReady ? "|ready" : "")) { await loadRooms() }
+    }
+    private var missingZones: [String] {
+        let available = Set(rooms.map(\.id))
+        return zones.subtracting(available).sorted()
     }
     private func loadRooms() async {
-        zones = []; rooms = []; roomsError = nil; roomsLoading = false
+        rooms = []; roomsError = nil; roomsLoading = false
+        guard !mapID.isEmpty else { zones = []; return }
+        guard mapsReady else { return }
         if store.demo {
-            if !mapID.isEmpty { rooms = (try? DemoContent.boundaries().filter(\.isRoom)) ?? [] }
+            rooms = (try? DemoContent.boundaries().filter(\.isRoom)) ?? []
+            restoreZones()
             return
         }
-        guard let floor = floors.first(where: { $0.id == mapID }), let robot = store.robot, let api = store.api else { return }
+        guard let floor = floors.first(where: { $0.id == mapID }), let robot = store.robot, let api = store.api else {
+            restoreZones()
+            return
+        }
         roomsLoading = true
         defer { if !Task.isCancelled { roomsLoading = false } }
         do {
             let value = try await api.boundaries(robot, map: floor)
             guard !Task.isCancelled else { return }
             rooms = value.filter(\.isRoom)
-        } catch { if !Task.isCancelled { roomsError = "Rooms couldn’t be loaded. This schedule will clean the whole floor." } }
+            restoreZones()
+        } catch { if !Task.isCancelled { roomsError = ScheduleCleaningCheck.roomsUnavailable } }
+    }
+    private func restoreZones() {
+        if !pendingZones.isEmpty {
+            zones = pendingZones
+            pendingZones = []
+        } else {
+            zones = zones.intersection(Set(rooms.map(\.id)))
+        }
     }
     private func save() async {
         let selectedRobot = store.selectedID
@@ -436,24 +491,29 @@ struct ScheduleEditor: View {
             let components = Calendar.current.dateComponents([.hour, .minute], from: time)
             let text = String(format: "%02d:%02d", components.hour ?? 0, components.minute ?? 0)
             let ordered = ScheduleDay.allCases.filter { days.contains($0) }
-            var event: CleaningSchedule
-            if let original { event = original; event.time = text; event.days = ordered }
-            else {
-                if !store.demo, !mapID.isEmpty, let api = store.api, let robot = store.robot {
-                    let current = try await api.maps(robot)
-                    guard let floor = current.first(where: { $0.id == mapID && $0.canClean(generation: robot.type) }) else {
-                        throw ClientError.message("The saved map changed. Close this form and load it again.")
-                    }
-                    if !zones.isEmpty {
-                        let boundaries = try await api.boundaries(robot, map: floor)
-                        guard zones.isSubset(of: Set(boundaries.filter(\.isRoom).map(\.id))) else {
-                            throw ClientError.message("The rooms changed. Close this form and select them again.")
-                        }
-                    }
+            let chosenMap = mapID.isEmpty ? nil : mapID
+            if !store.demo, let api = store.api, let robot = store.robot {
+                let current = try await api.maps(robot).filter { $0.canClean(generation: robot.type) }
+                let mapExists = chosenMap == nil || current.contains { $0.id == chosenMap }
+                var available = Set<String>()
+                var roomsLoaded = roomsError == nil
+                if mapExists, let chosenMap, let floor = current.first(where: { $0.id == chosenMap }) {
+                    let boundaries = try await api.boundaries(robot, map: floor)
+                    available = Set(boundaries.filter(\.isRoom).map(\.id))
+                    roomsLoaded = true
                 }
-                event = try CleaningSchedule.create(days: ordered, time: text, mode: mode, gentle: gentle, mapID: mapID.isEmpty ? nil : mapID, zoneIDs: zones.sorted())
+                if let refusal = ScheduleCleaningCheck.refusal(mapID: chosenMap, mapExists: mapExists, zoneIDs: zones.sorted(), availableZoneIDs: available, roomsLoaded: roomsLoaded || zones.isEmpty) {
+                    throw ClientError.message(refusal)
+                }
             }
-            event.enabled = enabled
+            let event: CleaningSchedule
+            if let original {
+                event = try original.updating(days: ordered, time: text, enabled: enabled, mode: mode, gentle: gentle, mapID: chosenMap, zoneIDs: zones.sorted())
+            } else {
+                var created = try CleaningSchedule.create(days: ordered, time: text, mode: mode, gentle: gentle, mapID: chosenMap, zoneIDs: zones.sorted())
+                created.enabled = enabled
+                event = created
+            }
             guard store.selectedID == selectedRobot, store.server?.origin == selectedServer else {
                 throw ClientError.message("The selected robot changed. Close this form and try again.")
             }

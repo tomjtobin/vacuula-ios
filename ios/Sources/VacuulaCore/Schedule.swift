@@ -46,6 +46,30 @@ public struct CleaningSchedule: Codable, Equatable, Identifiable, Sendable {
         try event.validate()
         return event
     }
+    /// Map, rooms, power and navigation stored in the cleaning command.
+    public var cleaningPlan: CleaningPlan {
+        guard case .object(let root) = command, case .array(let runs) = root["runs"], let first = runs.first, case .object(let run) = first else {
+            return CleaningPlan(mode: "eco", gentle: false, mapID: nil, zoneIDs: [])
+        }
+        let settings: [String: JSONValue] = if case .object(let value) = run["settings"] { value } else { [:] }
+        let mode = settings["mode"]?.string ?? "eco"
+        let gentle = settings["navigation_mode"]?.string == "gentle"
+        var mapID: String?
+        var zones: [String] = []
+        for item in runs {
+            guard case .object(let body) = item, case .object(let map) = body["map"] else { continue }
+            if mapID == nil { mapID = map["rank_id"]?.string }
+            if let track = map["track_id"]?.string, !track.isEmpty { zones.append(track) }
+        }
+        return CleaningPlan(mode: mode, gentle: gentle, mapID: mapID, zoneIDs: zones)
+    }
+    /// Keep this event’s identity and replace its timing and cleaning command.
+    public func updating(days: [ScheduleDay], time: String, enabled: Bool, mode: String, gentle: Bool, mapID: String?, zoneIDs: [String]) throws -> CleaningSchedule {
+        var event = try CleaningSchedule.create(days: days, time: time, mode: mode, gentle: gentle, mapID: mapID, zoneIDs: zoneIDs)
+        event.id = id
+        event.enabled = enabled
+        return event
+    }
     private var comparableCommand: JSONValue {
         guard case .object(var value) = command else { return command }
         // Firmware reports these global/legacy fields independently of the saved event.
@@ -58,6 +82,30 @@ public struct CleaningSchedule: Codable, Equatable, Identifiable, Sendable {
         other.id?.isEmpty == false && (id == nil || id == other.id) && enabled == other.enabled && Set(days) == Set(other.days) && time == other.time && comparableCommand == other.comparableCommand
     }
 }
+public struct CleaningPlan: Equatable, Sendable {
+    public var mode: String
+    public var gentle: Bool
+    public var mapID: String?
+    public var zoneIDs: [String]
+    public init(mode: String, gentle: Bool, mapID: String?, zoneIDs: [String]) {
+        self.mode = mode; self.gentle = gentle; self.mapID = mapID; self.zoneIDs = zoneIDs
+    }
+}
+
+public enum ScheduleCleaningCheck {
+    public static let missingMap = "This map is no longer available. Refresh the maps and choose one again. The saved schedule was not changed."
+    public static let missingRoom = "A selected room is no longer on the map. Refresh the rooms and choose them again. The saved schedule was not changed."
+    public static let roomsUnavailable = "Rooms couldn’t be loaded. Refresh the rooms before saving. The saved schedule was not changed."
+
+    /// A reason to refuse the write. Nil means the chosen map and rooms are still present.
+    public static func refusal(mapID: String?, mapExists: Bool, zoneIDs: [String], availableZoneIDs: Set<String>, roomsLoaded: Bool) -> String? {
+        if let mapID, !mapID.isEmpty, !mapExists { return missingMap }
+        if !zoneIDs.isEmpty, !roomsLoaded { return roomsUnavailable }
+        if !Set(zoneIDs).isSubset(of: availableZoneIDs) { return missingRoom }
+        return nil
+    }
+}
+
 public struct RobotSchedule: Decodable, Sendable {
     public let enabled: Bool
     public let events: [CleaningSchedule]
