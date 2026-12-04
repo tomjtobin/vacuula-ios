@@ -77,14 +77,38 @@ public struct Gen3ScheduleEvent: Codable, Equatable, Sendable {
     public var startTime: String
     public var mode: Int
     public var boundaryId: String?
-    public init(day: Int, startTime: String, mode: Int, boundaryId: String? = nil) {
-        self.day = day; self.startTime = startTime; self.mode = mode; self.boundaryId = boundaryId
+    /// Display only. The robot schedule is compared without it, so a missing name does not fail confirmation.
+    public var boundaryName: String?
+    public init(day: Int, startTime: String, mode: Int, boundaryId: String? = nil, boundaryName: String? = nil) {
+        self.day = day; self.startTime = startTime; self.mode = mode; self.boundaryId = boundaryId; self.boundaryName = boundaryName
     }
     public var dayTitle: String {
         ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][safe: day] ?? "Day"
     }
     public var modeTitle: String { mode == 2 ? "Normal" : "Eco" }
-    public var summary: String { boundaryId == nil ? "\(dayTitle) · \(modeTitle) · Whole home" : "\(dayTitle) · \(modeTitle) · One room" }
+    public var roomTitle: String {
+        guard let boundaryId, !boundaryId.isEmpty else { return "Whole home" }
+        let name = boundaryName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? "One room" : name
+    }
+    public var summary: String { "\(dayTitle) · \(modeTitle) · \(roomTitle)" }
+    /// Replace one saved time and leave every other event untouched.
+    public static func replacing(_ events: [Gen3ScheduleEvent], index: Int, original: Gen3ScheduleEvent, with updated: Gen3ScheduleEvent) throws -> [Gen3ScheduleEvent] {
+        var copy = events
+        if events.indices.contains(index), events[index].sameSlot(as: original) {
+            copy[index] = updated
+            return copy
+        }
+        let matches = events.indices.filter { events[$0].sameSlot(as: original) }
+        guard matches.count == 1, let only = matches.first else {
+            throw ClientError.message("This schedule changed. Refresh the list and edit it again.")
+        }
+        copy[only] = updated
+        return copy
+    }
+    public func sameSlot(as other: Gen3ScheduleEvent) -> Bool {
+        day == other.day && mode == other.mode && (boundaryId ?? "") == (other.boundaryId ?? "") && Self.clock(startTime) == Self.clock(other.startTime)
+    }
     public func validate() throws {
         guard (0...6).contains(day) else { throw ClientError.message("Choose a day of the week.") }
         guard mode == 1 || mode == 2 else { throw ClientError.message("Choose Eco or Normal cleaning.") }
@@ -103,12 +127,15 @@ public struct Gen3ScheduleEvent: Codable, Equatable, Sendable {
     public static func sameList(_ lhs: [Gen3ScheduleEvent], _ rhs: [Gen3ScheduleEvent]) -> Bool {
         lhs.map(normalized).sorted(by: ordered) == rhs.map(normalized).sorted(by: ordered)
     }
+    private static func clock(_ time: String) -> String {
+        let parts = time.split(separator: ":")
+        guard parts.count == 2, let hour = Int(parts[0]), let minute = Int(parts[1]) else { return time }
+        return String(format: "%02d:%02d", hour, minute)
+    }
     private static func normalized(_ event: Gen3ScheduleEvent) -> Gen3ScheduleEvent {
         var copy = event
-        let parts = event.startTime.split(separator: ":")
-        if parts.count == 2, let hour = Int(parts[0]), let minute = Int(parts[1]) {
-            copy.startTime = String(format: "%02d:%02d", hour, minute)
-        }
+        copy.startTime = clock(event.startTime)
+        copy.boundaryName = nil
         return copy
     }
     private static func ordered(_ lhs: Gen3ScheduleEvent, _ rhs: Gen3ScheduleEvent) -> Bool {
@@ -120,7 +147,7 @@ public struct Gen3Schedule: Equatable, Sendable {
     public var enabled: Bool
     public var events: [Gen3ScheduleEvent]
     public static func decode(_ data: Data) throws -> Gen3Schedule {
-        struct BoundaryRef: Decodable { let id: String? }
+        struct BoundaryRef: Decodable { let id: String?; let name: String? }
         struct Event: Decodable {
             let day: Int
             let startTime: String
@@ -133,7 +160,8 @@ public struct Gen3Schedule: Equatable, Sendable {
         let body = try JSONDecoder().decode(Envelope.self, from: data).data
         let events = (body.events ?? []).map { event in
             let boundary = event.boundaryId?.isEmpty == false ? event.boundaryId : event.boundary?.id
-            return Gen3ScheduleEvent(day: event.day, startTime: event.startTime, mode: event.mode, boundaryId: boundary?.isEmpty == false ? boundary : nil)
+            let name = event.boundary?.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return Gen3ScheduleEvent(day: event.day, startTime: event.startTime, mode: event.mode, boundaryId: boundary?.isEmpty == false ? boundary : nil, boundaryName: name?.isEmpty == false ? name : nil)
         }
         return Gen3Schedule(enabled: body.enabled, events: events)
     }

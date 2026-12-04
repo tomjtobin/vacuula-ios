@@ -169,6 +169,10 @@ public struct FloorMap: Decodable, Identifiable, Sendable {
     public let enabled: Bool?
     public var displayName: String { name == "(unnamed)" || name.isEmpty ? "Floor map" : name }
     public func canClean(generation: String) -> Bool { generation == "neato.gen4" ? promoted == true : enabled == true }
+    /// The floor the robot can clean now: the promoted Gen4 map, or the enabled Gen3 map.
+    public static func active(in maps: [FloorMap], generation: String) -> FloorMap? {
+        maps.first { $0.canClean(generation: generation) }
+    }
 }
 public struct Boundary: Decodable, Identifiable, Sendable {
     public let id: String
