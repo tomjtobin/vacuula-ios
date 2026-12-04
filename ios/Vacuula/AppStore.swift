@@ -5,12 +5,16 @@ import VacuulaCore
 
 @MainActor
 final class AppStore: ObservableObject {
-    enum Connection { case searching, connecting, choose, manual, failed, connected }
+    enum Connection { case searching, connecting, choose, manual, failed, unreachable, connected }
     @Published var connection: Connection = .searching
     @Published var candidates = [ServerIdentity]()
     @Published var candidateErrors = [String: String]()
     @Published var server: ServerIdentity?
     @Published var serverInfo: ServerInfo?
+    @Published var savedAddresses = SavedServerAddresses()
+    @Published var activeRoute: SavedServerAddresses.Kind?
+    @Published var routeErrors: [SavedServerAddresses.Kind: String] = [:]
+    @Published var connectionDetail: String?
     @Published var robots = [Robot]()
     @Published var selectedID: String?
     @Published var state: RobotState?
@@ -58,6 +62,7 @@ final class AppStore: ObservableObject {
     private var session = UUID()
     private var robotSession = UUID()
     private let defaults: UserDefaults
+    private let homeServerKey = "home-server"
     @Published private(set) var demo: Bool
     let readOnly: Bool
 
@@ -66,6 +71,7 @@ final class AppStore: ObservableObject {
         demo = ProcessInfo.processInfo.arguments.contains("--demo")
         readOnly = ProcessInfo.processInfo.arguments.contains("--read-only")
         mapRotation = MapRotation.load(defaults: defaults)
+        savedAddresses = SavedServerAddresses.load(defaults: defaults)
     }
     var robot: Robot? { robots.first { $0.id == selectedID } }
     var api: VacuulaAPI? { demo ? nil : server.map { VacuulaAPI(origin: $0.origin) } }
@@ -337,6 +343,10 @@ final class AppStore: ObservableObject {
         lifecycleTask = Task {
             if demo { loadDemo(); return }
             if ProcessInfo.processInfo.arguments.contains("--demo-entry") { connection = .manual; return }
+            if savedAddresses.hasEndpoint {
+                await connectSavedRoutes()
+                return
+            }
             if let saved {
                 connection = .connecting; server = saved
                 let target = (try? await discovery.remembered(saved)) ?? saved
@@ -353,13 +363,23 @@ final class AppStore: ObservableObject {
         isActive = true
         lifecycleTask = Task { await discover() }
     }
+    func retrySavedRoutes() {
+        guard !demo, pending == nil else { return }
+        suspend(); lifecycleTask = nil
+        isActive = true
+        lifecycleTask = Task { await connectSavedRoutes() }
+    }
     private func discover() async {
         guard !demo, !Task.isCancelled else { return }
-        connection = .searching; connectionMessage = nil; candidates = []; candidateErrors = [:]
+        connection = .searching; connectionDetail = nil; connectionMessage = nil; candidates = []; candidateErrors = [:]
         do {
             let found = try await discovery.scan()
             try Task.checkCancellation()
-            if found.isEmpty { connection = .manual; return }
+            if found.isEmpty {
+                if await fallbackToSavedVPN(homeNote: "No Vacuula server answered on the home network.") { return }
+                connection = .manual
+                return
+            }
             var valid = [ServerIdentity]()
             for candidate in found {
                 do { _ = try await VacuulaAPI(origin: candidate.origin).server(); valid.append(candidate) }
@@ -375,6 +395,111 @@ final class AppStore: ObservableObject {
         } catch is CancellationError { }
         catch { connectionMessage = error.localizedDescription; connection = .failed }
     }
+    /// Tries the remembered home service or a short local search, then the saved home address, then VPN.
+    private func connectSavedRoutes() async {
+        guard !demo, !Task.isCancelled else { return }
+        connection = .searching
+        connectionDetail = "Trying your home network."
+        connectionMessage = nil
+        routeErrors = [:]
+        var errors: [SavedServerAddresses.Kind: String] = [:]
+        var tried = Set<String>()
+        if let identity = storedHomeIdentity, identity.serviceName != nil {
+            let resolved = (try? await discovery.remembered(identity)) ?? identity
+            if Task.isCancelled { return }
+            if await connect(resolved, route: .home) { return }
+            tried.insert(resolved.origin.absoluteString)
+            if resolved.origin.absoluteString != identity.origin.absoluteString {
+                if await connect(identity, route: .home) { return }
+                tried.insert(identity.origin.absoluteString)
+            }
+            errors[.home] = connectionMessage ?? "The home network didn’t answer."
+        } else {
+            do {
+                let found = try await discovery.scan(startupAttempts: 15, browse: .seconds(2))
+                if Task.isCancelled { return }
+                var valid = [ServerIdentity]()
+                for candidate in found {
+                    do { _ = try await VacuulaAPI(origin: candidate.origin).server(); valid.append(candidate) }
+                    catch { candidateErrors[candidate.origin.absoluteString] = error.localizedDescription }
+                    if Task.isCancelled { return }
+                }
+                candidates = found
+                if valid.count > 1 {
+                    connectionDetail = nil
+                    connection = .choose
+                    return
+                }
+                if let only = valid.first {
+                    if await connect(only, route: .home) { return }
+                    tried.insert(only.origin.absoluteString)
+                    errors[.home] = connectionMessage ?? "The home network didn’t answer."
+                }
+            } catch is CancellationError { return }
+            catch { errors[.home] = error.localizedDescription }
+        }
+        let plan = ConnectionPlan.make(addresses: savedAddresses)
+        if let message = plan.homeError { errors[.home] = message }
+        if let origin = plan.home.first, !tried.contains(origin.absoluteString) {
+            connection = .searching
+            connectionDetail = "Trying your home network."
+            let target = ServerIdentity(origin: origin, name: origin.host ?? "Vacuula Server")
+            if await connect(target, route: .home) { return }
+            errors[.home] = connectionMessage ?? "The home network didn’t answer."
+        } else if errors[.home] == nil {
+            errors[.home] = "No Vacuula server answered on the home network."
+        }
+        if let message = plan.vpnError {
+            errors[.vpn] = message
+        } else if let origin = plan.vpn {
+            connection = .searching
+            connectionDetail = "Trying the VPN address."
+            let target = ServerIdentity(origin: origin, name: origin.host ?? "Vacuula Server")
+            if await connect(target, route: .vpn) { return }
+            errors[.vpn] = connectionMessage ?? "The VPN address didn’t answer."
+        }
+        if Task.isCancelled { return }
+        routeErrors = errors
+        connectionDetail = nil
+        connectionMessage = nil
+        connection = .unreachable
+    }
+    private func fallbackToSavedVPN(homeNote: String) async -> Bool {
+        guard savedAddresses.hasEndpoint else { return false }
+        if await connectConfiguredVPN() { return true }
+        if Task.isCancelled { return true }
+        routeErrors[.home] = routeErrors[.home] ?? homeNote
+        connectionDetail = nil
+        connection = .unreachable
+        return true
+    }
+    private func connectConfiguredVPN() async -> Bool {
+        let plan = ConnectionPlan.make(addresses: savedAddresses)
+        if let message = plan.vpnError {
+            routeErrors[.vpn] = message
+            return false
+        }
+        guard let origin = plan.vpn else { return false }
+        connection = .searching
+        connectionDetail = "Trying the VPN address."
+        let target = ServerIdentity(origin: origin, name: origin.host ?? "Vacuula Server")
+        if await connect(target, route: .vpn) { return true }
+        routeErrors[.vpn] = connectionMessage ?? "The VPN address didn’t answer."
+        return false
+    }
+    private var storedHomeIdentity: ServerIdentity? {
+        if let data = defaults.data(forKey: homeServerKey),
+           let identity = try? JSONDecoder().decode(ServerIdentity.self, from: data) {
+            return identity
+        }
+        guard let saved else { return nil }
+        if let vpn = try? savedAddresses.origin(.vpn), vpn.absoluteString == saved.origin.absoluteString { return nil }
+        return saved
+    }
+    private func inferredRoute(for origin: URL) -> SavedServerAddresses.Kind {
+        if let vpn = try? savedAddresses.origin(.vpn), vpn.absoluteString == origin.absoluteString { return .vpn }
+        return .home
+    }
     func choose(_ target: ServerIdentity) {
         guard !demo else { return }
         lifecycleTask?.cancel()
@@ -382,6 +507,18 @@ final class AppStore: ObservableObject {
             if !(await connect(target)), !Task.isCancelled { connection = .choose }
         }
     }
+    func updateSavedAddress(_ kind: SavedServerAddresses.Kind, text: String) {
+        savedAddresses = savedAddresses.setting(kind, text: text)
+        savedAddresses.save(defaults: defaults)
+    }
+
+    /// Confirms one saved address. Leaves the connected server unchanged.
+    func probeSavedAddress(_ kind: SavedServerAddresses.Kind) async throws -> ServerInfo {
+        if demo { throw ClientError.message("Demo stores addresses and does not contact a server.") }
+        let origin = try savedAddresses.origin(kind)
+        return try await VacuulaAPI(origin: origin).server()
+    }
+
     func manual(_ text: String) {
         guard !demo else { return }
         do {
@@ -393,7 +530,7 @@ final class AppStore: ObservableObject {
             }
         } catch { connectionMessage = error.localizedDescription }
     }
-    @discardableResult private func connect(_ target: ServerIdentity) async -> Bool {
+    @discardableResult private func connect(_ target: ServerIdentity, route: SavedServerAddresses.Kind? = nil) async -> Bool {
         guard !demo else { return false }
         connection = .connecting; connectionMessage = nil
         do {
@@ -401,9 +538,15 @@ final class AppStore: ObservableObject {
             let info = try await api.server()
             try Task.checkCancellation()
             stopStreams(); session = UUID(); robotSession = UUID()
+            let chosen = route ?? inferredRoute(for: target.origin)
             server = target; serverInfo = info; state = nil; observedAt = nil; robots = []; selectedID = nil; maps = []
             resetActivity(); resetSchedule()
-            defaults.set(try JSONEncoder().encode(target), forKey: "server")
+            let encoded = try JSONEncoder().encode(target)
+            defaults.set(encoded, forKey: "server")
+            if chosen == .home { defaults.set(encoded, forKey: homeServerKey) }
+            activeRoute = chosen
+            routeErrors = [:]
+            connectionDetail = nil
             connection = .connected
             await refreshInventory()
             startStreams()
@@ -627,7 +770,10 @@ final class AppStore: ObservableObject {
             lifecycleTask = Task {
                 guard let api else { return }
                 do { _ = try await api.server(); await refreshInventory(); await refresh(); startStreams() }
-                catch { await discover() }
+                catch {
+                    if savedAddresses.hasEndpoint { await connectSavedRoutes() }
+                    else { await discover() }
+                }
             }
         } else { start() }
     }
