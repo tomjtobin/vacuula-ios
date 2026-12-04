@@ -1,6 +1,6 @@
 # VAC-9 — Gli avvisi del D7 si leggono
 
-Status: ready  
+Status: done  
 Branch: `story/VAC-9-readable-d7-alerts`
 
 ## Storia

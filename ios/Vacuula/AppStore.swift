@@ -315,7 +315,7 @@ final class AppStore: ObservableObject {
         if let data = try? JSONEncoder().encode(Array(activity.readIDs)) { defaults.set(data, forKey: activityReadKey) }
     }
     func refreshActivity(older: Bool = false) async {
-        guard !demo, !activityLoading, let api, let robot, robot.type == "neato.gen4" else { return }
+        guard !demo, !activityLoading, let api, let robot, robot.type == "neato.gen4" || robot.type == "neato.gen3" else { return }
         if older && nextActivityCursor == nil { return }
         let token = robotSession
         let cursor = older ? nextActivityCursor : nil

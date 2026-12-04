@@ -113,20 +113,8 @@ public struct RobotIssue: Equatable, Identifiable, Sendable {
     public let code: String
     public var id: String { code }
     public init(code: String) { self.code = code }
-    public var title: String {
-        switch code {
-        case "dustbin_missing": return "Dirt bin missing"
-        case "picked_up": return "Robot lifted"
-        default: return code.replacingOccurrences(of: "_", with: " ").capitalized
-        }
-    }
-    public var detail: String {
-        switch code {
-        case "dustbin_missing": return "Put the dirt bin back in securely before resuming cleaning."
-        case "picked_up": return "Place the robot on the floor before resuming cleaning."
-        default: return "Check the robot before continuing."
-        }
-    }
+    public var title: String { RobotEventCopy.issue(code: code).title }
+    public var detail: String { RobotEventCopy.issue(code: code).detail }
 }
 
 public enum RobotAction: String, Sendable, CaseIterable { case start, pause, resume, stop, returnToBase }
