@@ -21,12 +21,13 @@ struct ActivityTests {
     @Test func optionalContextAndInvalidDatesRemainReadable() throws {
         let event = try JSONDecoder().decode(RobotNotification.self, from: Data("{\"id\":1,\"robot\":\"robot-a\",\"message_code\":\"new_future_message\",\"received_at\":\"invalid\"}".utf8))
         #expect(event.date == nil)
-        #expect(event.presentation.title == "Robot update")
+        #expect(event.presentation.title == "New Future Message")
+        #expect(event.presentation.detail.contains("current status"))
         #expect(!event.presentation.attention)
         #expect(item(2).date != nil)
         #expect(item(3, code: "nav_floorplan_zone_unreachable").presentation.detail.contains("selected room"))
     }
-    @Test func scheduleOutcomesAndMapFailuresHaveDifferentMeaning() {
+    @Test func scheduleOutcomesAndMapFailuresHaveDifferentMeaning() throws {
         #expect(!item(1).presentation.attention)
         let offbase = item(2, code: "routine_cleaning_start_offbase_error").presentation
         let battery = item(3, code: "routine_cleaning_start_low_battery_error").presentation
@@ -39,6 +40,21 @@ struct ActivityTests {
             #expect(text.detail.contains("current status"))
             #expect(!text.detail.contains("continues"))
         }
+        let finished = item(5, code: "clean_done").presentation
+        #expect(finished.title == "Cleaning finished")
+        #expect(!finished.attention)
+        let low = item(6, code: "batt_low").presentation
+        #expect(low.attention)
+        #expect(low.title != item(1).presentation.title)
+        let home = item(7, code: "clean_completed_to_start").presentation
+        #expect(home.title.contains("base"))
+        let stuck = item(8, code: "nav_stuck").presentation
+        #expect(stuck.attention)
+        let named = RobotNotification(id: 9, robot: "robot-a", messageCode: "maint_brush_stuck", payload: ["room": .string("Kitchen")], receivedAt: "2026-10-18T20:00:00Z")
+        #expect(named.presentation.detail.contains("Kitchen"))
+        let state = try RobotState.decode(Data(#"{"state":4,"action":1,"error":"maint_brush_stuck","alert":"none","details":{"isDocked":false,"isCharging":false,"charge":40},"availableCommands":{"start":false}}"#.utf8), generation: "neato.gen3")
+        #expect(state.title == "Brush is stuck")
+        #expect(state.primaryIssue?.detail.contains("brush") == true)
     }
     @Test func mergingHistoryAndSSEDeduplicatesAndSortsWithoutMixingRobots() {
         var feed = ActivityTimeline()

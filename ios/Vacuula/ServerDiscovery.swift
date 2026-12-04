@@ -11,7 +11,7 @@ final class ServerDiscovery: NSObject, @preconcurrency NetServiceDelegate {
     private var failure: String?
     private var ready = false
 
-    func scan() async throws -> [ServerIdentity] {
+    func scan(startupAttempts: Int = 100, browse: Duration = .seconds(5)) async throws -> [ServerIdentity] {
         stop(); services.removeAll(); resolved.removeAll(); failure = nil; ready = false
         let browser = NWBrowser(for: .bonjour(type: "_vacuula._tcp", domain: "local."), using: .tcp)
         self.browser = browser
@@ -46,13 +46,13 @@ final class ServerDiscovery: NSObject, @preconcurrency NetServiceDelegate {
         browser.start(queue: .main)
         defer { stop() }
         // Permission or browser startup delays must not be mistaken for an empty network.
-        for _ in 0..<100 {
+        for _ in 0..<startupAttempts {
             if ready || failure != nil { break }
             try await Task.sleep(for: .milliseconds(200))
         }
         if let failure { throw ClientError.message(failure) }
         guard ready else { throw ClientError.message("Discovery hasn’t started. Check local network access in Settings, then try again.") }
-        try await Task.sleep(for: .seconds(5))
+        try await Task.sleep(for: browse)
         if let failure { throw ClientError.message(failure) }
         // Give already discovered services a bounded chance to finish resolution.
         for _ in 0..<15 where resolved.count < services.count {

@@ -113,20 +113,8 @@ public struct RobotIssue: Equatable, Identifiable, Sendable {
     public let code: String
     public var id: String { code }
     public init(code: String) { self.code = code }
-    public var title: String {
-        switch code {
-        case "dustbin_missing": return "Dirt bin missing"
-        case "picked_up": return "Robot lifted"
-        default: return code.replacingOccurrences(of: "_", with: " ").capitalized
-        }
-    }
-    public var detail: String {
-        switch code {
-        case "dustbin_missing": return "Put the dirt bin back in securely before resuming cleaning."
-        case "picked_up": return "Place the robot on the floor before resuming cleaning."
-        default: return "Check the robot before continuing."
-        }
-    }
+    public var title: String { RobotEventCopy.issue(code: code).title }
+    public var detail: String { RobotEventCopy.issue(code: code).detail }
 }
 
 public enum RobotAction: String, Sendable, CaseIterable { case start, pause, resume, stop, returnToBase }
@@ -169,6 +157,10 @@ public struct FloorMap: Decodable, Identifiable, Sendable {
     public let enabled: Bool?
     public var displayName: String { name == "(unnamed)" || name.isEmpty ? "Floor map" : name }
     public func canClean(generation: String) -> Bool { generation == "neato.gen4" ? promoted == true : enabled == true }
+    /// The floor the robot can clean now: the promoted Gen4 map, or the enabled Gen3 map.
+    public static func active(in maps: [FloorMap], generation: String) -> FloorMap? {
+        maps.first { $0.canClean(generation: generation) }
+    }
 }
 public struct Boundary: Decodable, Identifiable, Sendable {
     public let id: String
