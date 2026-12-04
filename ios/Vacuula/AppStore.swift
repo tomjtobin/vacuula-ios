@@ -5,17 +5,26 @@ import VacuulaCore
 
 @MainActor
 final class AppStore: ObservableObject {
-    enum Connection { case searching, connecting, choose, manual, failed, connected }
+    enum Connection { case searching, connecting, choose, manual, failed, unreachable, connected }
     @Published var connection: Connection = .searching
     @Published var candidates = [ServerIdentity]()
     @Published var candidateErrors = [String: String]()
     @Published var server: ServerIdentity?
     @Published var serverInfo: ServerInfo?
+    @Published var savedAddresses = SavedServerAddresses()
+    @Published var activeRoute: SavedServerAddresses.Kind?
+    @Published var routeErrors: [SavedServerAddresses.Kind: String] = [:]
+    @Published var connectionDetail: String?
     @Published var robots = [Robot]()
     @Published var selectedID: String?
     @Published var state: RobotState?
     @Published var observedAt: Date?
     @Published var maps = [FloorMap]()
+    @Published var roomBoundaries = [Boundary]()
+    @Published var roomsReady = false
+    @Published var roomsError: String?
+    @Published var startingRoomName: String?
+    private var roomStartSent = false
     @Published var notice: String?
     @Published var connectionMessage: String?
     @Published var pending: String?
@@ -58,6 +67,7 @@ final class AppStore: ObservableObject {
     private var session = UUID()
     private var robotSession = UUID()
     private let defaults: UserDefaults
+    private let homeServerKey = "home-server"
     @Published private(set) var demo: Bool
     let readOnly: Bool
 
@@ -66,8 +76,15 @@ final class AppStore: ObservableObject {
         demo = ProcessInfo.processInfo.arguments.contains("--demo")
         readOnly = ProcessInfo.processInfo.arguments.contains("--read-only")
         mapRotation = MapRotation.load(defaults: defaults)
+        savedAddresses = SavedServerAddresses.load(defaults: defaults)
     }
     var robot: Robot? { robots.first { $0.id == selectedID } }
+    var activeMap: FloorMap? { robot.flatMap { FloorMap.active(in: maps, generation: $0.type) } }
+    var roomCleanActivity: RoomCleanActivity? {
+        guard let state else { return nil }
+        return RoomCleanReadiness.activity(state: state.state, action: state.action)
+    }
+    var cleanableRooms: [Boundary] { roomBoundaries.filter(\.isRoom) }
     var api: VacuulaAPI? { demo ? nil : server.map { VacuulaAPI(origin: $0.origin) } }
     var isFresh: Bool { observedAt.map { Date().timeIntervalSince($0) < 60 } ?? false }
     var canControl: Bool { isActive && !demo && !readOnly && !requiresReconciliation && robot?.connected == true && robot?.supported == true && isFresh && pending == nil && !refreshing }
@@ -337,6 +354,10 @@ final class AppStore: ObservableObject {
         lifecycleTask = Task {
             if demo { loadDemo(); return }
             if ProcessInfo.processInfo.arguments.contains("--demo-entry") { connection = .manual; return }
+            if savedAddresses.hasEndpoint {
+                await connectSavedRoutes()
+                return
+            }
             if let saved {
                 connection = .connecting; server = saved
                 let target = (try? await discovery.remembered(saved)) ?? saved
@@ -353,13 +374,23 @@ final class AppStore: ObservableObject {
         isActive = true
         lifecycleTask = Task { await discover() }
     }
+    func retrySavedRoutes() {
+        guard !demo, pending == nil else { return }
+        suspend(); lifecycleTask = nil
+        isActive = true
+        lifecycleTask = Task { await connectSavedRoutes() }
+    }
     private func discover() async {
         guard !demo, !Task.isCancelled else { return }
-        connection = .searching; connectionMessage = nil; candidates = []; candidateErrors = [:]
+        connection = .searching; connectionDetail = nil; connectionMessage = nil; candidates = []; candidateErrors = [:]
         do {
             let found = try await discovery.scan()
             try Task.checkCancellation()
-            if found.isEmpty { connection = .manual; return }
+            if found.isEmpty {
+                if await fallbackToSavedVPN(homeNote: "No Vacuula server answered on the home network.") { return }
+                connection = .manual
+                return
+            }
             var valid = [ServerIdentity]()
             for candidate in found {
                 do { _ = try await VacuulaAPI(origin: candidate.origin).server(); valid.append(candidate) }
@@ -375,6 +406,111 @@ final class AppStore: ObservableObject {
         } catch is CancellationError { }
         catch { connectionMessage = error.localizedDescription; connection = .failed }
     }
+    /// Tries the remembered home service or a short local search, then the saved home address, then VPN.
+    private func connectSavedRoutes() async {
+        guard !demo, !Task.isCancelled else { return }
+        connection = .searching
+        connectionDetail = "Trying your home network."
+        connectionMessage = nil
+        routeErrors = [:]
+        var errors: [SavedServerAddresses.Kind: String] = [:]
+        var tried = Set<String>()
+        if let identity = storedHomeIdentity, identity.serviceName != nil {
+            let resolved = (try? await discovery.remembered(identity)) ?? identity
+            if Task.isCancelled { return }
+            if await connect(resolved, route: .home) { return }
+            tried.insert(resolved.origin.absoluteString)
+            if resolved.origin.absoluteString != identity.origin.absoluteString {
+                if await connect(identity, route: .home) { return }
+                tried.insert(identity.origin.absoluteString)
+            }
+            errors[.home] = connectionMessage ?? "The home network didn’t answer."
+        } else {
+            do {
+                let found = try await discovery.scan(startupAttempts: 15, browse: .seconds(2))
+                if Task.isCancelled { return }
+                var valid = [ServerIdentity]()
+                for candidate in found {
+                    do { _ = try await VacuulaAPI(origin: candidate.origin).server(); valid.append(candidate) }
+                    catch { candidateErrors[candidate.origin.absoluteString] = error.localizedDescription }
+                    if Task.isCancelled { return }
+                }
+                candidates = found
+                if valid.count > 1 {
+                    connectionDetail = nil
+                    connection = .choose
+                    return
+                }
+                if let only = valid.first {
+                    if await connect(only, route: .home) { return }
+                    tried.insert(only.origin.absoluteString)
+                    errors[.home] = connectionMessage ?? "The home network didn’t answer."
+                }
+            } catch is CancellationError { return }
+            catch { errors[.home] = error.localizedDescription }
+        }
+        let plan = ConnectionPlan.make(addresses: savedAddresses)
+        if let message = plan.homeError { errors[.home] = message }
+        if let origin = plan.home.first, !tried.contains(origin.absoluteString) {
+            connection = .searching
+            connectionDetail = "Trying your home network."
+            let target = ServerIdentity(origin: origin, name: origin.host ?? "Vacuula Server")
+            if await connect(target, route: .home) { return }
+            errors[.home] = connectionMessage ?? "The home network didn’t answer."
+        } else if errors[.home] == nil {
+            errors[.home] = "No Vacuula server answered on the home network."
+        }
+        if let message = plan.vpnError {
+            errors[.vpn] = message
+        } else if let origin = plan.vpn {
+            connection = .searching
+            connectionDetail = "Trying the VPN address."
+            let target = ServerIdentity(origin: origin, name: origin.host ?? "Vacuula Server")
+            if await connect(target, route: .vpn) { return }
+            errors[.vpn] = connectionMessage ?? "The VPN address didn’t answer."
+        }
+        if Task.isCancelled { return }
+        routeErrors = errors
+        connectionDetail = nil
+        connectionMessage = nil
+        connection = .unreachable
+    }
+    private func fallbackToSavedVPN(homeNote: String) async -> Bool {
+        guard savedAddresses.hasEndpoint else { return false }
+        if await connectConfiguredVPN() { return true }
+        if Task.isCancelled { return true }
+        routeErrors[.home] = routeErrors[.home] ?? homeNote
+        connectionDetail = nil
+        connection = .unreachable
+        return true
+    }
+    private func connectConfiguredVPN() async -> Bool {
+        let plan = ConnectionPlan.make(addresses: savedAddresses)
+        if let message = plan.vpnError {
+            routeErrors[.vpn] = message
+            return false
+        }
+        guard let origin = plan.vpn else { return false }
+        connection = .searching
+        connectionDetail = "Trying the VPN address."
+        let target = ServerIdentity(origin: origin, name: origin.host ?? "Vacuula Server")
+        if await connect(target, route: .vpn) { return true }
+        routeErrors[.vpn] = connectionMessage ?? "The VPN address didn’t answer."
+        return false
+    }
+    private var storedHomeIdentity: ServerIdentity? {
+        if let data = defaults.data(forKey: homeServerKey),
+           let identity = try? JSONDecoder().decode(ServerIdentity.self, from: data) {
+            return identity
+        }
+        guard let saved else { return nil }
+        if let vpn = try? savedAddresses.origin(.vpn), vpn.absoluteString == saved.origin.absoluteString { return nil }
+        return saved
+    }
+    private func inferredRoute(for origin: URL) -> SavedServerAddresses.Kind {
+        if let vpn = try? savedAddresses.origin(.vpn), vpn.absoluteString == origin.absoluteString { return .vpn }
+        return .home
+    }
     func choose(_ target: ServerIdentity) {
         guard !demo else { return }
         lifecycleTask?.cancel()
@@ -382,6 +518,18 @@ final class AppStore: ObservableObject {
             if !(await connect(target)), !Task.isCancelled { connection = .choose }
         }
     }
+    func updateSavedAddress(_ kind: SavedServerAddresses.Kind, text: String) {
+        savedAddresses = savedAddresses.setting(kind, text: text)
+        savedAddresses.save(defaults: defaults)
+    }
+
+    /// Confirms one saved address. Leaves the connected server unchanged.
+    func probeSavedAddress(_ kind: SavedServerAddresses.Kind) async throws -> ServerInfo {
+        if demo { throw ClientError.message("Demo stores addresses and does not contact a server.") }
+        let origin = try savedAddresses.origin(kind)
+        return try await VacuulaAPI(origin: origin).server()
+    }
+
     func manual(_ text: String) {
         guard !demo else { return }
         do {
@@ -393,7 +541,7 @@ final class AppStore: ObservableObject {
             }
         } catch { connectionMessage = error.localizedDescription }
     }
-    @discardableResult private func connect(_ target: ServerIdentity) async -> Bool {
+    @discardableResult private func connect(_ target: ServerIdentity, route: SavedServerAddresses.Kind? = nil) async -> Bool {
         guard !demo else { return false }
         connection = .connecting; connectionMessage = nil
         do {
@@ -401,9 +549,16 @@ final class AppStore: ObservableObject {
             let info = try await api.server()
             try Task.checkCancellation()
             stopStreams(); session = UUID(); robotSession = UUID()
+            let chosen = route ?? inferredRoute(for: target.origin)
             server = target; serverInfo = info; state = nil; observedAt = nil; robots = []; selectedID = nil; maps = []
+            roomBoundaries = []; roomsReady = false; roomsError = nil
             resetActivity(); resetSchedule()
-            defaults.set(try JSONEncoder().encode(target), forKey: "server")
+            let encoded = try JSONEncoder().encode(target)
+            defaults.set(encoded, forKey: "server")
+            if chosen == .home { defaults.set(encoded, forKey: homeServerKey) }
+            activeRoute = chosen
+            routeErrors = [:]
+            connectionDetail = nil
             connection = .connected
             await refreshInventory()
             startStreams()
@@ -417,6 +572,7 @@ final class AppStore: ObservableObject {
         guard !demo, pending == nil else { return }
         robotTask?.cancel(); commandTask?.cancel(); refreshTask?.cancel()
         selectedID = id; robotSession = UUID(); state = nil; observedAt = nil; maps = []; notice = nil; requiresReconciliation = false
+        roomBoundaries = []; roomsReady = false; roomsError = nil
         resetActivity(); resetSchedule()
         refreshing = false
         defaults.set(id, forKey: selectionKey)
@@ -455,17 +611,47 @@ final class AppStore: ObservableObject {
             state = value; observedAt = Date(); requiresReconciliation = false
             do {
                 let floors = try await api.maps(robot)
-                if token == robotSession, !Task.isCancelled { maps = floors }
-            } catch { if token == robotSession { notice = "Status updated. Maps couldn’t be refreshed: \(error.localizedDescription)" } }
+                guard token == robotSession, !Task.isCancelled else { return }
+                maps = floors
+                await loadActiveRooms(floors, robot: robot, api: api, token: token)
+            } catch { if token == robotSession { notice = "Status updated. Maps couldn’t be refreshed: \(error.localizedDescription)"; roomsReady = true } }
         } catch { if token == robotSession, !Task.isCancelled { observedAt = nil; notice = error.localizedDescription } }
+    }
+    private func loadActiveRooms(_ floors: [FloorMap], robot: Robot, api: VacuulaAPI, token: UUID) async {
+        guard let floor = FloorMap.active(in: floors, generation: robot.type) else {
+            guard token == robotSession else { return }
+            roomBoundaries = []; roomsError = nil; roomsReady = true
+            return
+        }
+        do {
+            let zones = try await api.boundaries(robot, map: floor)
+            guard token == robotSession, !Task.isCancelled else { return }
+            roomBoundaries = zones
+            roomsError = nil
+            roomsReady = true
+        } catch {
+            guard token == robotSession, !Task.isCancelled else { return }
+            roomBoundaries = []
+            roomsError = "Rooms couldn’t be loaded. \(error.localizedDescription)"
+            roomsReady = true
+        }
     }
     func perform(_ action: RobotAction, map: FloorMap? = nil, zones: Set<String> = []) {
         guard canControl, let robot, let api else { return }
         let token = robotSession
-        pending = action == .returnToBase ? "Checking return to base…" : "Checking robot…"
+        let roomStart = action == .start && map != nil && !zones.isEmpty
+        roomStartSent = false
+        if roomStart {
+            let known = roomBoundaries.filter { $0.isRoom && zones.contains($0.id) }
+            startingRoomName = RoomStart.displayName(for: known)
+            pending = RoomStart.progress(roomName: startingRoomName ?? "Room")
+        } else {
+            startingRoomName = nil
+            pending = action == .returnToBase ? "Checking return to base…" : "Checking robot…"
+        }
         notice = nil
         commandTask = Task {
-            defer { if token == robotSession { pending = nil } }
+            defer { if token == robotSession { pending = nil; startingRoomName = nil; roomStartSent = false } }
             do {
                 let fresh = try await api.state(robot)
                 try assertCurrent(token)
@@ -485,6 +671,8 @@ final class AppStore: ObservableObject {
                     try await api.command(robot, payload: RobotCommand.build(.returnToBase, generation: robot.type))
                     try await waitFor(robot, api: api, token: token, seconds: 120) { $0.docked }
                     notice = "The robot is on the base."
+                } else if roomStart, let map {
+                    try await startRoom(map, zones: zones, robot: robot, api: api, token: token, fresh: fresh)
                 } else {
                     guard fresh.commands.contains(action) else { throw ClientError.message("That action isn’t available right now. Refresh the robot’s status and try again.") }
                     var cleaningMapID = map?.id
@@ -492,12 +680,6 @@ final class AppStore: ObservableObject {
                         // Use the active floorplan so its uploaded no-go areas apply to house cleaning.
                         let floors = try await api.maps(robot)
                         cleaningMapID = floors.first(where: { $0.promoted == true })?.id
-                    }
-                    if let map {
-                        let floors = try await api.maps(robot)
-                        guard floors.contains(where: { $0.id == map.id && $0.canClean(generation: robot.type) }), fresh.docked, !zones.isEmpty else { throw ClientError.message("Room cleaning needs a ready map, selected rooms and a robot on its base.") }
-                        let boundaries = try await api.boundaries(robot, map: map)
-                        guard zones.isSubset(of: Set(boundaries.filter(\.isRoom).map(\.id))) else { throw ClientError.message("These rooms have changed. Refresh the map and select them again.") }
                     }
                     try assertCurrent(token)
                     pending = "Sending request…"
@@ -517,13 +699,58 @@ final class AppStore: ObservableObject {
             } catch is CancellationError { }
             catch {
                 if token == robotSession {
-                    requiresReconciliation = true
-                    notice = error.localizedDescription + " No action will be sent again automatically."
-                    // Reconcile ambiguous responses; never repeat a motion command.
-                    await refresh()
+                    if roomStartSent, let name = startingRoomName {
+                        requiresReconciliation = true
+                        let outcome = RoomStart.unconfirmed(roomName: name)
+                        // The command was already sent. Refresh the status and never send it again.
+                        await refresh()
+                        if token == robotSession { notice = outcome }
+                    } else if roomStart {
+                        let reason = error.localizedDescription
+                        await refresh()
+                        if token == robotSession { notice = reason }
+                    } else {
+                        requiresReconciliation = true
+                        notice = error.localizedDescription + " No action will be sent again automatically."
+                        await refresh()
+                    }
                 }
             }
         }
+    }
+    private func startRoom(_ map: FloorMap, zones: Set<String>, robot: Robot, api: VacuulaAPI, token: UUID, fresh: RobotState) async throws {
+        let floors = try await api.maps(robot)
+        try assertCurrent(token)
+        guard floors.contains(where: { $0.id == map.id && $0.canClean(generation: robot.type) }) else {
+            notice = RoomStart.mapInactive(roomName: startingRoomName ?? "Room")
+            return
+        }
+        let boundaries = try await api.boundaries(robot, map: map)
+        try assertCurrent(token)
+        roomBoundaries = boundaries
+        roomsError = nil
+        roomsReady = true
+        let chosen = boundaries.filter { $0.isRoom && zones.contains($0.id) }
+        if !chosen.isEmpty { startingRoomName = RoomStart.displayName(for: chosen) }
+        let name = startingRoomName ?? "Room"
+        pending = RoomStart.progress(roomName: name)
+        let stillValid = !zones.isEmpty && zones.isSubset(of: Set(boundaries.filter(\.isRoom).map(\.id)))
+        if let refusal = RoomStart.refusal(docked: fresh.docked, startAvailable: fresh.commands.contains(.start), roomStillValid: stillValid) {
+            notice = refusal.explanation(roomName: name)
+            return
+        }
+        try assertCurrent(token)
+        roomStartSent = true
+        try await api.command(robot, payload: RobotCommand.build(.start, generation: robot.type, mode: mode, gentle: gentle, mapID: map.id, zoneIDs: zones.sorted()))
+        try assertCurrent(token)
+        do {
+            try await waitFor(robot, api: api, token: token, seconds: 15) { $0.state == "busy" }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw UnconfirmedRoomStart()
+        }
+        notice = RoomStart.started(roomName: name)
     }
     private func assertCurrent(_ token: UUID) throws {
         try Task.checkCancellation()
@@ -627,7 +854,10 @@ final class AppStore: ObservableObject {
             lifecycleTask = Task {
                 guard let api else { return }
                 do { _ = try await api.server(); await refreshInventory(); await refresh(); startStreams() }
-                catch { await discover() }
+                catch {
+                    if savedAddresses.hasEndpoint { await connectSavedRoutes() }
+                    else { await discover() }
+                }
             }
         } else { start() }
     }
@@ -641,6 +871,7 @@ final class AppStore: ObservableObject {
         guard demo else { return }
         suspend(); showActivity = false
         server = nil; serverInfo = nil; robots = []; selectedID = nil; maps = []
+        roomBoundaries = []; roomsReady = false; roomsError = nil
         state = nil; notice = nil; requiresReconciliation = false
         resetActivity(); resetSchedule()
         mapRotation = MapRotation.load(defaults: defaults)
@@ -655,6 +886,9 @@ final class AppStore: ObservableObject {
         activity = ActivityTimeline()
         mapRotation = .degrees0
         maps = (try? DemoContent.floor()).map { [$0] } ?? []
+        roomBoundaries = (try? DemoContent.boundaries()) ?? []
+        roomsReady = true
+        roomsError = nil
         schedules = ProcessInfo.processInfo.arguments.contains("--demo-empty-schedules") ? [] : (try? DemoContent.schedules()) ?? []
         scheduleLoaded = true
         serverInfo = try? JSONDecoder().decode(ServerInfo.self, from: Data(#"{"version":"Demo","timezone":"America/Los_Angeles"}"#.utf8))
