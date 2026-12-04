@@ -1,6 +1,6 @@
 # VAC-7 — La lista dice cosa succederà
 
-Status: ready  
+Status: done  
 Branch: `story/VAC-7-schedule-list-shows-plan`  
 Dipende da: VAC-5, VAC-6
 

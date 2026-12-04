@@ -90,6 +90,28 @@ public struct CleaningPlan: Equatable, Sendable {
     public init(mode: String, gentle: Bool, mapID: String?, zoneIDs: [String]) {
         self.mode = mode; self.gentle = gentle; self.mapID = mapID; self.zoneIDs = zoneIDs
     }
+    public static let unavailableRoom = "Room no longer available"
+    public var powerTitle: String {
+        switch mode {
+        case "turbo": return "Turbo"
+        case "normal": return "Normal"
+        case "eco": return "Eco"
+        default: return mode.isEmpty ? "Eco" : mode.capitalized
+        }
+    }
+    /// Time stays separate. This is the rest of the row: power, then a room, the whole floor, or the whole home.
+    public func listDetail(roomNames: [String: String] = [:], namesReady: Bool = false) -> String {
+        "\(powerTitle) · \(areaTitle(roomNames: roomNames, namesReady: namesReady))"
+    }
+    public func areaTitle(roomNames: [String: String], namesReady: Bool) -> String {
+        if mapID?.isEmpty != false { return "Whole home" }
+        if zoneIDs.isEmpty { return "Whole floor" }
+        if !namesReady { return zoneIDs.count == 1 ? "One room" : "\(zoneIDs.count) rooms" }
+        return zoneIDs.map { id in
+            let name = roomNames[id]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return name.isEmpty ? Self.unavailableRoom : name
+        }.joined(separator: ", ")
+    }
 }
 
 public enum ScheduleCleaningCheck {
@@ -139,7 +161,21 @@ public struct Gen3ScheduleEvent: Codable, Equatable, Sendable {
         let name = boundaryName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return name.isEmpty ? "One room" : name
     }
-    public var summary: String { "\(dayTitle) · \(modeTitle) · \(roomTitle)" }
+    public var summary: String { planLine() }
+    /// Uses the current map when its rooms have loaded, so a saved id without a name can be shown as gone.
+    public func planLine(rooms: [Boundary] = [], roomsReady: Bool = false) -> String {
+        "\(dayTitle) · \(modeTitle) · \(areaTitle(rooms: rooms, roomsReady: roomsReady))"
+    }
+    public func areaTitle(rooms: [Boundary], roomsReady: Bool) -> String {
+        guard let boundaryId, !boundaryId.isEmpty else { return "Whole home" }
+        if let match = rooms.first(where: { $0.id == boundaryId }) {
+            let name = match.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            return name.isEmpty ? "Unnamed room" : name
+        }
+        if roomsReady { return CleaningPlan.unavailableRoom }
+        return roomTitle
+    }
+    public static let chooseAnotherRoom = "Choose another room. This one is no longer available."
     /// Replace one saved time and leave every other event untouched.
     public static func replacing(_ events: [Gen3ScheduleEvent], index: Int, original: Gen3ScheduleEvent, with updated: Gen3ScheduleEvent) throws -> [Gen3ScheduleEvent] {
         var copy = events
@@ -152,6 +188,20 @@ public struct Gen3ScheduleEvent: Codable, Equatable, Sendable {
             throw ClientError.message("This schedule changed. Refresh the list and edit it again.")
         }
         copy[only] = updated
+        return copy
+    }
+    /// Remove one saved time and leave every other event untouched.
+    public static func removing(_ events: [Gen3ScheduleEvent], index: Int, original: Gen3ScheduleEvent) throws -> [Gen3ScheduleEvent] {
+        var copy = events
+        if events.indices.contains(index), events[index].sameSlot(as: original) {
+            copy.remove(at: index)
+            return copy
+        }
+        let matches = events.indices.filter { events[$0].sameSlot(as: original) }
+        guard matches.count == 1, let only = matches.first else {
+            throw ClientError.message("This schedule changed. Refresh the list and edit it again.")
+        }
+        copy.remove(at: only)
         return copy
     }
     public func sameSlot(as other: Gen3ScheduleEvent) -> Bool {

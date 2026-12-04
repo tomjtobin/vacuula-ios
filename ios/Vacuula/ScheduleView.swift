@@ -3,14 +3,17 @@ import VacuulaCore
 
 struct ScheduleView: View {
     @EnvironmentObject private var store: AppStore
-    @State private var adding = false
-    @State private var editing: CleaningSchedule?
-    @State private var deleting: CleaningSchedule?
+    @State private var editor: CleaningEditor?
     var body: some View {
+        if store.robot?.type == "neato.gen3" {
+            Gen3ScheduleContent()
+        } else {
+            robotSchedule
+        }
+    }
+    private var robotSchedule: some View {
         List {
-            if store.robot?.type == "neato.gen3" {
-                Gen3ScheduleContent()
-            } else if store.robot?.type != "neato.gen4" {
+            if store.robot?.type != "neato.gen4" {
                 ContentUnavailableView("Scheduling unavailable", systemImage: "calendar", description: Text("Scheduling isn’t available for this robot."))
             } else {
                 if store.robot?.connected != true { Text("Connect the robot to view or change its schedule.").foregroundStyle(.secondary) }
@@ -48,20 +51,20 @@ struct ScheduleView: View {
                                         VStack(alignment: .leading, spacing: 4) {
                                             Text(event.time).font(.title2.bold()).monospacedDigit()
                                             Text(event.repeatDescription).font(.subheadline).foregroundStyle(.secondary)
+                                            Text(planDetail(event)).font(.subheadline).foregroundStyle(.secondary)
+                                                .accessibilityIdentifier("schedule-plan")
                                         }
                                     }.tint(store.canEditSchedule ? .teal : .gray).disabled(!store.canEditSchedule || event.id == nil)
-                                    HStack {
-                                        Button { editing = event } label: { Label("Edit", systemImage: "pencil").foregroundStyle(store.canEditSchedule ? Color.teal : Color.secondary) }
-                                        Spacer()
-                                        Button(role: .destructive) { deleting = event } label: { Label("Delete", systemImage: "trash").foregroundStyle(store.canEditSchedule ? Color.red : Color.secondary) }
-                                    }.buttonStyle(.borderless).disabled(!store.canEditSchedule || event.id == nil)
+                                    Button { editor = .edit(event) } label: { Label("Edit", systemImage: "pencil").foregroundStyle(store.canEditSchedule ? Color.teal : Color.secondary) }
+                                        .buttonStyle(.borderless)
+                                        .disabled(!store.canEditSchedule || event.id == nil)
                                 }.padding(.vertical, 4)
                             }
                         } footer: { if !store.scheduleEnabled { Text("The robot reports scheduling is disabled.") } }
                     }
                 }
                 Section {
-                    Button { adding = true } label: {
+                    Button { editor = .add } label: {
                         Label("Add schedule", systemImage: "plus")
                             .foregroundStyle(store.canEditSchedule ? Color.teal : Color.secondary)
                     }
@@ -69,49 +72,46 @@ struct ScheduleView: View {
                 } footer: {
                     Text(store.demo ? "Preview schedules stay in this session. The robot is not changed." : store.readOnly ? "Read-only preview. Schedule changes are disabled." : "Schedules repeat every week. Leave the robot charged on its base before the scheduled time.")
                 }
-                RecentRunsSection(scheduledOnly: true)
                 Section {
                     LabeledContent("Time zone", value: store.serverInfo?.timezone ?? "Robot’s configured time zone")
                 } footer: { Text("Choose the time at the robot’s location. Saving a schedule does not start cleaning immediately. Scheduled outcomes appear in Activity when the robot reports them.") }
             }
         }
-        .navigationTitle("Schedule")
-        .onAppear { store.loadSchedule(); Task { await store.refreshHistory() } }
-        .refreshable { await store.refreshSchedule(); await store.refreshHistory() }
-        .onChange(of: store.isActive) { _, active in
-            if active { store.loadSchedule(); Task { await store.refreshHistory() } }
-        }
-        .toolbar {
-            Button { store.loadSchedule() } label: {
-                Label("Refresh schedule", systemImage: "arrow.clockwise")
-                    .foregroundStyle(store.scheduleLoading || store.pending != nil || store.robot?.connected != true ? Color.secondary : Color.teal)
+        .scheduleChrome(store: store)
+        .sheet(item: $editor) { request in
+            NavigationStack {
+                switch request {
+                case .add: ScheduleEditor()
+                case .edit(let event): ScheduleEditor(original: event)
+                }
             }
-                .disabled(store.scheduleLoading || store.pending != nil || store.robot?.connected != true)
         }
-        .sheet(isPresented: $adding) { NavigationStack { ScheduleEditor() } }
-        .sheet(item: $editing) { event in NavigationStack { ScheduleEditor(original: event) } }
-        .confirmationDialog("Delete this repeating schedule?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) {
-            Button("Delete schedule", role: .destructive) {
-                if let id = deleting?.id { Task { _ = await store.saveSchedule(nil, deleting: id) } }
-                deleting = nil
-            }
+    }
+    private var roomNames: [String: String] {
+        Dictionary(store.cleanableRooms.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+    }
+    private func planDetail(_ event: CleaningSchedule) -> String {
+        let ready = store.roomsReady && store.activeMap?.id == event.cleaningPlan.mapID
+        return event.cleaningPlan.listDetail(roomNames: roomNames, namesReady: ready)
+    }
+}
+
+private enum CleaningEditor: Identifiable {
+    case add
+    case edit(CleaningSchedule)
+    var id: String {
+        switch self {
+        case .add: return "add"
+        case .edit(let event): return "edit-\(event.id ?? event.time)"
         }
     }
 }
 
-private struct Gen3EditTarget: Identifiable {
-    let index: Int
-    let event: Gen3ScheduleEvent
-    var id: String { "\(index)-\(event.day)-\(event.startTime)-\(event.mode)-\(event.boundaryId ?? "")" }
-}
-
 struct Gen3ScheduleContent: View {
     @EnvironmentObject private var store: AppStore
-    @State private var adding = false
-    @State private var editing: Gen3EditTarget?
-    @State private var deleting: Int?
+    @State private var editor: Gen3Editor?
     var body: some View {
-        Group {
+        List {
             if store.robot?.connected != true { Text("Connect the robot to view or change its schedule.").foregroundStyle(.secondary) }
             if store.scheduleLoading {
                 Section {
@@ -140,47 +140,75 @@ struct Gen3ScheduleContent: View {
                     }))
                     .tint(store.canEditSchedule ? .teal : .gray)
                     .disabled(!store.canEditSchedule)
-                } footer: { Text("One switch turns every saved time on or off. Each time repeats weekly.") }
+                } footer: { Text("This switch turns all saved times on or off together. Each time repeats weekly.") }
                 if store.gen3Events.isEmpty {
                     ContentUnavailableView("No scheduled cleans", systemImage: "calendar", description: Text("Add a day and time to clean automatically."))
                 } else {
                     Section {
                         ForEach(Array(store.gen3Events.enumerated()), id: \.offset) { index, event in
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(event.startTime).font(.title2.bold()).monospacedDigit()
-                                Text(event.summary).font(.subheadline).foregroundStyle(.secondary)
-                                HStack {
-                                    Button("Edit") { editing = Gen3EditTarget(index: index, event: event) }
-                                        .disabled(!store.canEditSchedule)
-                                        .accessibilityIdentifier("edit-schedule-\(index)")
-                                    Spacer()
-                                    Button(role: .destructive) { deleting = index } label: { Label("Delete", systemImage: "trash") }
-                                        .disabled(!store.canEditSchedule)
+                            Button { editor = .edit(index: index, event: event) } label: {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text(event.startTime).font(.title2.bold()).monospacedDigit().foregroundStyle(.primary)
+                                    Text(event.planLine(rooms: store.cleanableRooms, roomsReady: store.roomsReady))
+                                        .font(.subheadline).foregroundStyle(.secondary)
+                                        .accessibilityIdentifier("schedule-plan")
+                                    Text("Edit").foregroundStyle(store.canEditSchedule ? Color.teal : Color.secondary)
                                 }
-                            }.padding(.vertical, 4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!store.canEditSchedule)
+                            .accessibilityIdentifier("edit-schedule-\(index)")
+                            .padding(.vertical, 4)
                         }
                     }
                 }
                 Section {
-                    Button { adding = true } label: { Label("Add schedule", systemImage: "plus").foregroundStyle(store.canEditSchedule ? Color.teal : Color.secondary) }
+                    Button { editor = .add } label: { Label("Add schedule", systemImage: "plus").foregroundStyle(store.canEditSchedule ? Color.teal : Color.secondary) }
                         .disabled(!store.canEditSchedule)
                 } footer: { Text("Times use the robot’s time zone. Saving a schedule does not start cleaning immediately.") }
             }
-            RecentRunsSection(scheduledOnly: true)
             Section { LabeledContent("Time zone", value: store.serverInfo?.timezone ?? "Robot’s configured time zone") }
         }
-        .sheet(isPresented: $adding) { NavigationStack { Gen3ScheduleEditor() } }
-        .sheet(item: $editing) { target in NavigationStack { Gen3ScheduleEditor(editing: target.event, index: target.index) } }
-        .confirmationDialog("Delete this scheduled clean?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) {
-            Button("Delete schedule", role: .destructive) {
-                if let index = deleting, store.gen3Events.indices.contains(index) {
-                    var events = store.gen3Events
-                    events.remove(at: index)
-                    Task { _ = await store.saveGen3Schedule(events) }
+        .scheduleChrome(store: store)
+        .sheet(item: $editor) { request in
+            NavigationStack {
+                switch request {
+                case .add: Gen3ScheduleEditor()
+                case .edit(let index, let event): Gen3ScheduleEditor(editing: event, index: index)
                 }
-                deleting = nil
             }
         }
+    }
+}
+
+private enum Gen3Editor: Identifiable {
+    case add
+    case edit(index: Int, event: Gen3ScheduleEvent)
+    var id: String {
+        switch self {
+        case .add: return "add"
+        case .edit(let index, let event): return "edit-\(index)-\(event.day)-\(event.startTime)-\(event.mode)-\(event.boundaryId ?? "")"
+        }
+    }
+}
+
+private extension View {
+    func scheduleChrome(store: AppStore) -> some View {
+        navigationTitle("Schedule")
+            .onAppear { store.loadSchedule() }
+            .refreshable { await store.refreshSchedule() }
+            .onChange(of: store.isActive) { _, active in
+                if active { store.loadSchedule() }
+            }
+            .toolbar {
+                Button { store.loadSchedule() } label: {
+                    Label("Refresh schedule", systemImage: "arrow.clockwise")
+                        .foregroundStyle(store.scheduleLoading || store.pending != nil || store.robot?.connected != true ? Color.secondary : Color.teal)
+                }
+                .disabled(store.scheduleLoading || store.pending != nil || store.robot?.connected != true)
+            }
     }
 }
 
@@ -199,6 +227,7 @@ struct Gen3ScheduleEditor: View {
     @State private var roomsLoading = false
     @State private var error: String?
     @State private var saving = false
+    @State private var confirmingDelete = false
     private let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 
     init(editing: Gen3ScheduleEvent? = nil, index: Int? = nil) {
@@ -239,20 +268,30 @@ struct Gen3ScheduleEditor: View {
                     }
                 }
             } footer: {
-                if !roomID.isEmpty, !roomsLoading, !rooms.contains(where: { $0.id == roomID }) {
-                    Text("That room is no longer on the map.")
+                if mustChooseAnotherRoom {
+                    Text(Gen3ScheduleEvent.chooseAnotherRoom)
                 } else {
                     Text("This robot cleans one room at a time. Leave the room empty to clean the whole home.")
                 }
             }
             if let error { Section { Text(error).foregroundStyle(.red) } }
+            if editing != nil {
+                Section {
+                    Button("Delete", role: .destructive) { confirmingDelete = true }
+                        .disabled(saving || !store.canEditSchedule)
+                        .accessibilityIdentifier("delete-schedule")
+                }
+            }
         }
         .navigationTitle(editing == nil ? "New schedule" : "Edit schedule")
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("Delete this scheduled clean?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button("Delete schedule", role: .destructive) { Task { await deleteSaved() } }
+        }
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
             ToolbarItem(placement: .confirmationAction) {
-                Button("Save") { Task { await save() } }.disabled(saving || !store.canEditSchedule)
+                Button("Save") { Task { await save() } }.disabled(saving || !store.canEditSchedule || mustChooseAnotherRoom)
             }
         }
         .task {
@@ -261,6 +300,12 @@ struct Gen3ScheduleEditor: View {
             if mapID.isEmpty, editing?.boundaryId?.isEmpty == false, let floor = floors.first { mapID = floor.id }
         }
         .task(id: mapID) { await loadRooms() }
+    }
+    private var mustChooseAnotherRoom: Bool {
+        guard let saved = editing?.boundaryId, !saved.isEmpty, !roomID.isEmpty else { return false }
+        if rooms.contains(where: { $0.id == roomID }) { return false }
+        if roomsLoading { return true }
+        return !mapID.isEmpty || (editing?.boundaryName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false)
     }
     private var missingRoomTitle: String {
         let name = editing?.boundaryName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -296,6 +341,17 @@ struct Gen3ScheduleEditor: View {
             }
             _ = await store.saveGen3Schedule(events)
             dismiss()
+        } catch { self.error = error.localizedDescription }
+    }
+    private func deleteSaved() async {
+        guard let editing, let index else { return }
+        saving = true
+        error = nil
+        defer { saving = false }
+        do {
+            let events = try Gen3ScheduleEvent.removing(store.gen3Events, index: index, original: editing)
+            if await store.saveGen3Schedule(events) { dismiss() }
+            else if let message = store.scheduleError { error = message }
         } catch { self.error = error.localizedDescription }
     }
 }
@@ -336,6 +392,7 @@ struct ScheduleEditor: View {
     @State private var roomsError: String?
     @State private var error: String?
     @State private var saving = false
+    @State private var confirmingDelete = false
     private var canSave: Bool { !days.isEmpty && mapsReady && !roomsLoading && !saving && store.canEditSchedule }
     var body: some View {
         Form {
@@ -407,8 +464,18 @@ struct ScheduleEditor: View {
                 Button("Refresh saved schedules") { Task { await store.refreshSchedule(); if !store.scheduleNeedsRefresh { dismiss() } } }.disabled(saving || store.pending != nil)
             }
             Section { Text("Repeats weekly on the selected days. You can turn it off or delete it after testing Activity.").foregroundStyle(.secondary) }
+            if original != nil {
+                Section {
+                    Button("Delete", role: .destructive) { confirmingDelete = true }
+                        .disabled(saving || !store.canEditSchedule || original?.id == nil)
+                        .accessibilityIdentifier("delete-schedule")
+                }
+            }
         }
         .disabled(saving)
+        .confirmationDialog("Delete this repeating schedule?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button("Delete schedule", role: .destructive) { Task { await deleteSaved() } }
+        }
         .navigationTitle(original == nil ? "New schedule" : "Edit schedule")
         .navigationBarTitleDisplayMode(.inline)
         .interactiveDismissDisabled(saving)
@@ -519,5 +586,13 @@ struct ScheduleEditor: View {
             }
             if await store.saveSchedule(event) { dismiss() }
         } catch { self.error = error.localizedDescription }
+    }
+    private func deleteSaved() async {
+        guard let id = original?.id else { return }
+        saving = true
+        error = nil
+        defer { saving = false }
+        if await store.saveSchedule(nil, deleting: id) { dismiss() }
+        else if let message = store.scheduleError { error = message }
     }
 }

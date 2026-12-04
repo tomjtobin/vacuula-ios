@@ -94,6 +94,15 @@ struct ScheduleTests {
         #expect(decoded.events.first?.boundaryName == "Kitchen")
         #expect(decoded.events.first?.summary.contains("Kitchen") == true)
         #expect(home.summary.contains("Whole home"))
+        let gone = Gen3ScheduleEvent(day: 1, startTime: "09:00", mode: 1, boundaryId: "old")
+        #expect(gone.planLine().contains("One room"))
+        #expect(gone.planLine(rooms: [], roomsReady: true).contains(CleaningPlan.unavailableRoom))
+        let floor = CleaningPlan(mode: "eco", gentle: false, mapID: "floor", zoneIDs: [])
+        #expect(floor.listDetail() == "Eco · Whole floor")
+        let named = CleaningPlan(mode: "turbo", gentle: false, mapID: "floor", zoneIDs: ["kitchen"])
+        #expect(named.listDetail(roomNames: ["kitchen": "Kitchen"], namesReady: true) == "Turbo · Kitchen")
+        #expect(named.listDetail(roomNames: [:], namesReady: true) == "Turbo · \(CleaningPlan.unavailableRoom)")
+        #expect(CleaningPlan(mode: "eco", gentle: false, mapID: nil, zoneIDs: []).listDetail() == "Eco · Whole home")
         let renamed = Gen3ScheduleEvent(day: 1, startTime: "09:05", mode: 1, boundaryId: "kitchen", boundaryName: "Cook room")
         #expect(Gen3ScheduleEvent.sameList([decoded.events[0]], [renamed]))
         let other = Gen3ScheduleEvent(day: 2, startTime: "07:00", mode: 1)
@@ -101,5 +110,7 @@ struct ScheduleTests {
         let replaced = try Gen3ScheduleEvent.replacing([other, home], index: 1, original: home, with: edited)
         #expect(replaced == [other, edited])
         #expect(throws: (any Error).self) { try Gen3ScheduleEvent.replacing([other, other], index: 0, original: home, with: edited) }
+        #expect(try Gen3ScheduleEvent.removing([other, home], index: 1, original: home) == [other])
+        #expect(throws: (any Error).self) { try Gen3ScheduleEvent.removing([other, other], index: 0, original: home) }
     }
 }
