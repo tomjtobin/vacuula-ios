@@ -20,6 +20,9 @@ final class AppStore: ObservableObject {
     @Published var state: RobotState?
     @Published var observedAt: Date?
     @Published var maps = [FloorMap]()
+    @Published var roomBoundaries = [Boundary]()
+    @Published var roomsReady = false
+    @Published var roomsError: String?
     @Published var notice: String?
     @Published var connectionMessage: String?
     @Published var pending: String?
@@ -74,6 +77,12 @@ final class AppStore: ObservableObject {
         savedAddresses = SavedServerAddresses.load(defaults: defaults)
     }
     var robot: Robot? { robots.first { $0.id == selectedID } }
+    var activeMap: FloorMap? { robot.flatMap { FloorMap.active(in: maps, generation: $0.type) } }
+    var roomCleanActivity: RoomCleanActivity? {
+        guard let state else { return nil }
+        return RoomCleanReadiness.activity(state: state.state, action: state.action)
+    }
+    var cleanableRooms: [Boundary] { roomBoundaries.filter(\.isRoom) }
     var api: VacuulaAPI? { demo ? nil : server.map { VacuulaAPI(origin: $0.origin) } }
     var isFresh: Bool { observedAt.map { Date().timeIntervalSince($0) < 60 } ?? false }
     var canControl: Bool { isActive && !demo && !readOnly && !requiresReconciliation && robot?.connected == true && robot?.supported == true && isFresh && pending == nil && !refreshing }
@@ -540,6 +549,7 @@ final class AppStore: ObservableObject {
             stopStreams(); session = UUID(); robotSession = UUID()
             let chosen = route ?? inferredRoute(for: target.origin)
             server = target; serverInfo = info; state = nil; observedAt = nil; robots = []; selectedID = nil; maps = []
+            roomBoundaries = []; roomsReady = false; roomsError = nil
             resetActivity(); resetSchedule()
             let encoded = try JSONEncoder().encode(target)
             defaults.set(encoded, forKey: "server")
@@ -560,6 +570,7 @@ final class AppStore: ObservableObject {
         guard !demo, pending == nil else { return }
         robotTask?.cancel(); commandTask?.cancel(); refreshTask?.cancel()
         selectedID = id; robotSession = UUID(); state = nil; observedAt = nil; maps = []; notice = nil; requiresReconciliation = false
+        roomBoundaries = []; roomsReady = false; roomsError = nil
         resetActivity(); resetSchedule()
         refreshing = false
         defaults.set(id, forKey: selectionKey)
@@ -598,9 +609,30 @@ final class AppStore: ObservableObject {
             state = value; observedAt = Date(); requiresReconciliation = false
             do {
                 let floors = try await api.maps(robot)
-                if token == robotSession, !Task.isCancelled { maps = floors }
-            } catch { if token == robotSession { notice = "Status updated. Maps couldn’t be refreshed: \(error.localizedDescription)" } }
+                guard token == robotSession, !Task.isCancelled else { return }
+                maps = floors
+                await loadActiveRooms(floors, robot: robot, api: api, token: token)
+            } catch { if token == robotSession { notice = "Status updated. Maps couldn’t be refreshed: \(error.localizedDescription)"; roomsReady = true } }
         } catch { if token == robotSession, !Task.isCancelled { observedAt = nil; notice = error.localizedDescription } }
+    }
+    private func loadActiveRooms(_ floors: [FloorMap], robot: Robot, api: VacuulaAPI, token: UUID) async {
+        guard let floor = FloorMap.active(in: floors, generation: robot.type) else {
+            guard token == robotSession else { return }
+            roomBoundaries = []; roomsError = nil; roomsReady = true
+            return
+        }
+        do {
+            let zones = try await api.boundaries(robot, map: floor)
+            guard token == robotSession, !Task.isCancelled else { return }
+            roomBoundaries = zones
+            roomsError = nil
+            roomsReady = true
+        } catch {
+            guard token == robotSession, !Task.isCancelled else { return }
+            roomBoundaries = []
+            roomsError = "Rooms couldn’t be loaded. \(error.localizedDescription)"
+            roomsReady = true
+        }
     }
     func perform(_ action: RobotAction, map: FloorMap? = nil, zones: Set<String> = []) {
         guard canControl, let robot, let api else { return }
@@ -787,6 +819,7 @@ final class AppStore: ObservableObject {
         guard demo else { return }
         suspend(); showActivity = false
         server = nil; serverInfo = nil; robots = []; selectedID = nil; maps = []
+        roomBoundaries = []; roomsReady = false; roomsError = nil
         state = nil; notice = nil; requiresReconciliation = false
         resetActivity(); resetSchedule()
         mapRotation = MapRotation.load(defaults: defaults)
@@ -801,6 +834,9 @@ final class AppStore: ObservableObject {
         activity = ActivityTimeline()
         mapRotation = .degrees0
         maps = (try? DemoContent.floor()).map { [$0] } ?? []
+        roomBoundaries = (try? DemoContent.boundaries()) ?? []
+        roomsReady = true
+        roomsError = nil
         schedules = ProcessInfo.processInfo.arguments.contains("--demo-empty-schedules") ? [] : (try? DemoContent.schedules()) ?? []
         scheduleLoaded = true
         serverInfo = try? JSONDecoder().decode(ServerInfo.self, from: Data(#"{"version":"Demo","timezone":"America/Los_Angeles"}"#.utf8))

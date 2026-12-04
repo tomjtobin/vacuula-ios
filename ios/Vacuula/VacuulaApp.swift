@@ -270,6 +270,7 @@ struct RobotView: View {
                             Toggle("Gentle navigation", isOn: $store.gentle)
                                 .accessibilityIdentifier("gentle-navigation")
                         }.disabled(store.pending != nil)
+                        if robot.connected { RoomCleanSection() }
                     } else {
                         Section { Text("Controls for this robot model aren’t available in this version.") }
                     }

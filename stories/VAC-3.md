@@ -1,6 +1,6 @@
 # VAC-3 — Faccio partire la pulizia di una stanza
 
-Status: ready  
+Status: done  
 Branch: `story/VAC-3-start-room-cleaning`
 
 ## Storia
