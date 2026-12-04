@@ -114,6 +114,21 @@ public enum RobotEventCopy {
     ]
 }
 
+/// A Notification Center item for one new live event. History loaded on reconnect does not produce one.
+public struct SystemEventNotice: Equatable, Sendable {
+    public let id: Int64
+    public let title: String
+    public let body: String
+    public init(id: Int64, title: String, body: String) {
+        self.id = id; self.title = title; self.body = body
+    }
+    public static func live(item: RobotNotification, wasNew: Bool, historyReady: Bool) -> SystemEventNotice? {
+        guard wasNew, historyReady, let date = item.date, abs(date.timeIntervalSinceNow) < 120 else { return nil }
+        let text = item.presentation
+        return SystemEventNotice(id: item.id, title: text.title, body: text.detail)
+    }
+}
+
 public struct ActivityPresentation: Equatable, Sendable {
     public let title: String
     public let detail: String

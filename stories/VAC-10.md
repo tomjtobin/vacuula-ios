@@ -1,6 +1,6 @@
 # VAC-10 — Quegli avvisi arrivano sul telefono
 
-Status: ready  
+Status: done  
 Branch: `story/VAC-10-system-notifications`  
 Dipende da: VAC-9
 

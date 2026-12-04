@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import UIKit
+import UserNotifications
 import VacuulaCore
 
 @MainActor
@@ -54,6 +55,7 @@ final class AppStore: ObservableObject {
     @Published var nextActivityCursor: Int64?
     @Published var activityBanner: RobotNotification?
     @Published var showActivity = false
+    @Published var focusedActivityID: Int64?
     private var restoringCleaningPreferences = false
     private var historyUpdatedAt: Date?
     private var bannerTask: Task<Void, Never>?
@@ -336,6 +338,9 @@ final class AppStore: ObservableObject {
     private func receiveNotification(_ item: RobotNotification, token: UUID) {
         guard token == robotSession, item.robot == selectedID, isActive else { return }
         let added = activity.merge([item], robot: item.robot)
+        if !demo, let notice = SystemEventNotice.live(item: item, wasNew: !added.isEmpty, historyReady: activityLoaded) {
+            Task { await SystemAlerts.shared.deliver(notice) }
+        }
         guard !added.isEmpty, activityLoaded, !showActivity,
               let date = item.date, abs(date.timeIntervalSinceNow) < 120 else { return }
         bannerTask?.cancel(); activityBanner = item
@@ -347,7 +352,11 @@ final class AppStore: ObservableObject {
         }
     }
     func dismissActivityBanner() { bannerTask?.cancel(); bannerTask = nil; activityBanner = nil }
-    func openActivity() { dismissActivityBanner(); showActivity = true }
+    func openActivity(event id: Int64? = nil) {
+        dismissActivityBanner()
+        focusedActivityID = id
+        showActivity = true
+    }
 
     func start() {
         guard lifecycleTask == nil else { return }
@@ -836,6 +845,22 @@ final class AppStore: ObservableObject {
         if historyUpdatedAt.map({ Date().timeIntervalSince($0) > 60 }) ?? true { await refreshHistory() }
     }
     private func stopStreams() { inventoryTask?.cancel(); inventoryTask = nil; robotTask?.cancel(); robotTask = nil; refreshTask?.cancel(); refreshTask = nil }
+    private var backgroundHold: UIBackgroundTaskIdentifier = .invalid
+    /// Keep the server session while iOS allows background time, so a new event can reach Notification Center after the phone locks.
+    func holdSessionWhileBackgrounded() {
+        endBackgroundHold()
+        backgroundHold = UIApplication.shared.beginBackgroundTask { [weak self] in
+            Task { @MainActor in
+                self?.suspend()
+                self?.endBackgroundHold()
+            }
+        }
+    }
+    func endBackgroundHold() {
+        guard backgroundHold != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundHold)
+        backgroundHold = .invalid
+    }
     func suspend() {
         isActive = false; lifecycleTask?.cancel(); lifecycleTask = nil; discovery.stop(); stopStreams()
         commandTask?.cancel(); commandTask = nil; pending = nil; observedAt = nil
@@ -921,5 +946,36 @@ final class AppStore: ObservableObject {
             state = try? RobotState.decode(Data(#"{"body":{"state":"error","action":"cleaning","errors":[{"code":"dustbin_missing","severity":"error"}],"available_commands":{"cancel":true,"resume":false},"details":{"charge":85,"is_docked":false,"is_charging":false}}}"#.utf8), generation: "neato.gen4")
         }
         notice = nil
+    }
+}
+
+@MainActor
+final class SystemAlerts: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = SystemAlerts()
+    weak var store: AppStore?
+    func deliver(_ notice: SystemEventNotice) async {
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        switch settings.authorizationStatus {
+        case .notDetermined:
+            let allowed = (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
+            guard allowed else { return }
+        case .authorized, .provisional, .ephemeral:
+            break
+        default:
+            return
+        }
+        let content = UNMutableNotificationContent()
+        content.title = notice.title
+        content.body = notice.body
+        content.userInfo = ["eventID": NSNumber(value: notice.id)]
+        try? await center.add(UNNotificationRequest(identifier: "vacuula-event-\(notice.id)", content: content, trigger: nil))
+    }
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        UIApplication.shared.applicationState == .active ? [.list, .sound] : [.banner, .list, .sound]
+    }
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        let id = (response.notification.request.content.userInfo["eventID"] as? NSNumber)?.int64Value
+        store?.openActivity(event: id)
     }
 }

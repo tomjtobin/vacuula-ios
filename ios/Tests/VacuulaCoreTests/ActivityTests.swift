@@ -77,6 +77,13 @@ struct ActivityTests {
         restored.markRead(2)
         #expect(restored.unreadCount == 0)
     }
+    @Test func reconnectHistoryDoesNotBecomeASystemNotice() {
+        let recent = RobotNotification(id: 4, robot: "robot-a", messageCode: "clean_done", receivedAt: ISO8601DateFormatter().string(from: Date()))
+        #expect(SystemEventNotice.live(item: recent, wasNew: true, historyReady: true)?.title == "Cleaning finished")
+        #expect(SystemEventNotice.live(item: recent, wasNew: false, historyReady: true) == nil)
+        #expect(SystemEventNotice.live(item: recent, wasNew: true, historyReady: false) == nil)
+        #expect(SystemEventNotice.live(item: item(8), wasNew: true, historyReady: true) == nil)
+    }
     @Test func malformedNotificationCannotBeTreatedAsStatusOrHistory() {
         #expect(throws: (any Error).self) {
             try JSONDecoder().decode(RobotNotification.self, from: Data("{\"body\":{\"state\":\"idle\"}}".utf8))

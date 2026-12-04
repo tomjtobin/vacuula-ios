@@ -6,6 +6,7 @@ struct ActivityView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        ScrollViewReader { proxy in
         List {
             Section {
                 if store.robot?.type != "neato.gen4" && store.robot?.type != "neato.gen3" {
@@ -36,6 +37,7 @@ struct ActivityView: View {
                             ActivityRow(item: item, unread: store.activity.isUnread(item))
                         }
                         .buttonStyle(.plain)
+                        .id(item.id)
                         .accessibilityHint(store.activity.isUnread(item) ? "Marks this event as read." : "")
                     }
                 }
@@ -69,6 +71,14 @@ struct ActivityView: View {
         }
         .refreshable { await store.refreshActivity() }
         .task { await store.refreshActivity() }
+        .onAppear { revealFocusedEvent(proxy) }
+        .onChange(of: store.focusedActivityID) { _, _ in revealFocusedEvent(proxy) }
+        }
+    }
+    private func revealFocusedEvent(_ proxy: ScrollViewProxy) {
+        guard let id = store.focusedActivityID else { return }
+        proxy.scrollTo(id, anchor: .center)
+        store.markActivityRead(id)
     }
 }
 

@@ -1,10 +1,17 @@
 import SwiftUI
+import UserNotifications
 import VacuulaCore
 
 @main
 struct VacuulaApp: App {
-    @StateObject private var store = AppStore()
+    @StateObject private var store: AppStore
     @Environment(\.scenePhase) private var scenePhase
+    init() {
+        let store = AppStore()
+        _store = StateObject(wrappedValue: store)
+        SystemAlerts.shared.store = store
+        UNUserNotificationCenter.current().delegate = SystemAlerts.shared
+    }
     var body: some Scene {
         WindowGroup {
             RootView()
@@ -20,8 +27,12 @@ struct VacuulaApp: App {
                     }
                 }
                 .onChange(of: scenePhase) { _, phase in
-                    if phase == .active { store.resume() }
-                    else if phase == .background { store.suspend() }
+                    if phase == .active {
+                        store.endBackgroundHold()
+                        store.resume()
+                    } else if phase == .background {
+                        store.holdSessionWhileBackgrounded()
+                    }
                 }
         }
     }
