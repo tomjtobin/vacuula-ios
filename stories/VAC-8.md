@@ -1,6 +1,6 @@
 # VAC-8 — Gestisco lo schedule in un modo solo
 
-Status: ready  
+Status: done  
 Branch: `story/VAC-8-simpler-schedule-management`  
 Dipende da: VAC-5, VAC-7
 

@@ -16,30 +16,14 @@ struct ScheduleView: View {
             if store.robot?.type != "neato.gen4" {
                 ContentUnavailableView("Scheduling unavailable", systemImage: "calendar", description: Text("Scheduling isn’t available for this robot."))
             } else {
-                if store.robot?.connected != true { Text("Connect the robot to view or change its schedule.").foregroundStyle(.secondary) }
-                if store.scheduleLoading {
-                    Section {
-                        ProgressView("Loading schedule…")
-                        Text("Checking the robot’s saved times before changes are available.")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                    }.accessibilityIdentifier("schedule-loading")
-                } else if let error = store.scheduleError {
-                    Section {
-                        Label("Schedule unavailable", systemImage: "exclamationmark.arrow.trianglehead.2.clockwise.rotate.90")
-                        Text(error).font(.subheadline).foregroundStyle(.secondary)
-                        Button("Try again") { store.loadSchedule() }.disabled(store.robot?.connected != true)
-                    }.accessibilityIdentifier("schedule-error")
-                } else if !store.scheduleLoaded || store.scheduleNeedsRefresh {
-                    Section {
-                        Label(store.scheduleLoaded ? "Schedule needs refreshing" : "Schedule not loaded", systemImage: "calendar.badge.clock")
-                        Text("Saved times will appear after the robot answers. Schedule changes are unavailable until then.")
-                            .font(.subheadline).foregroundStyle(.secondary)
-                        Button("Load schedule") { store.loadSchedule() }.disabled(store.robot?.connected != true)
-                    }.accessibilityIdentifier("schedule-incomplete")
-                }
-                if store.scheduleLoaded {
+                ScheduleGate()
+                if store.scheduleReady {
                     if store.schedules.isEmpty {
-                        ContentUnavailableView("No scheduled cleans", systemImage: "calendar", description: Text("Add a time and repeat days to clean automatically."))
+                        Section {
+                            Text("No scheduled cleans yet. Add a time and the days it should repeat.")
+                                .foregroundStyle(.secondary)
+                            AddScheduleButton { editor = .add }
+                        }
                     } else {
                         Section {
                             ForEach(store.schedules, id: \.id) { event in
@@ -61,16 +45,14 @@ struct ScheduleView: View {
                                 }.padding(.vertical, 4)
                             }
                         } footer: { if !store.scheduleEnabled { Text("The robot reports scheduling is disabled.") } }
+                        Section {
+                            AddScheduleButton { editor = .add }
+                        } footer: {
+                            Text(store.demo ? "Preview schedules stay in this session. The robot is not changed." : store.readOnly ? "Read-only preview. Schedule changes are disabled." : "Schedules repeat every week. Leave the robot charged on its base before the scheduled time.")
+                        }
                     }
-                }
-                Section {
-                    Button { editor = .add } label: {
-                        Label("Add schedule", systemImage: "plus")
-                            .foregroundStyle(store.canEditSchedule ? Color.teal : Color.secondary)
-                    }
-                        .disabled(!store.canEditSchedule).accessibilityIdentifier("add-schedule")
-                } footer: {
-                    Text(store.demo ? "Preview schedules stay in this session. The robot is not changed." : store.readOnly ? "Read-only preview. Schedule changes are disabled." : "Schedules repeat every week. Leave the robot charged on its base before the scheduled time.")
+                } else {
+                    AddScheduleButton { editor = .add }.disabled(true)
                 }
                 Section {
                     LabeledContent("Time zone", value: store.serverInfo?.timezone ?? "Robot’s configured time zone")
@@ -112,28 +94,8 @@ struct Gen3ScheduleContent: View {
     @State private var editor: Gen3Editor?
     var body: some View {
         List {
-            if store.robot?.connected != true { Text("Connect the robot to view or change its schedule.").foregroundStyle(.secondary) }
-            if store.scheduleLoading {
-                Section {
-                    ProgressView("Loading schedule…")
-                    Text("Checking the robot’s saved times before changes are available.")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
-            } else if let error = store.scheduleError {
-                Section {
-                    Label("Schedule unavailable", systemImage: "exclamationmark.arrow.trianglehead.2.clockwise.rotate.90")
-                    Text(error).font(.subheadline).foregroundStyle(.secondary)
-                    Button("Try again") { store.loadSchedule() }.disabled(store.robot?.connected != true)
-                }
-            } else if !store.scheduleLoaded || store.scheduleNeedsRefresh {
-                Section {
-                    Label(store.scheduleLoaded ? "Schedule needs refreshing" : "Schedule not loaded", systemImage: "calendar.badge.clock")
-                    Text("Saved times will appear after the robot answers. Schedule changes are unavailable until then.")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                    Button("Load schedule") { store.loadSchedule() }.disabled(store.robot?.connected != true)
-                }
-            }
-            if store.scheduleLoaded {
+            ScheduleGate()
+            if store.scheduleReady {
                 Section {
                     Toggle("Schedule enabled", isOn: Binding(get: { store.scheduleEnabled }, set: { enabled in
                         Task { _ = await store.setGen3ScheduleEnabled(enabled) }
@@ -142,7 +104,11 @@ struct Gen3ScheduleContent: View {
                     .disabled(!store.canEditSchedule)
                 } footer: { Text("This switch turns all saved times on or off together. Each time repeats weekly.") }
                 if store.gen3Events.isEmpty {
-                    ContentUnavailableView("No scheduled cleans", systemImage: "calendar", description: Text("Add a day and time to clean automatically."))
+                    Section {
+                        Text("No scheduled cleans yet. Add a day and a time.")
+                            .foregroundStyle(.secondary)
+                        AddScheduleButton { editor = .add }
+                    }
                 } else {
                     Section {
                         ForEach(Array(store.gen3Events.enumerated()), id: \.offset) { index, event in
@@ -163,11 +129,12 @@ struct Gen3ScheduleContent: View {
                             .padding(.vertical, 4)
                         }
                     }
+                    Section {
+                        AddScheduleButton { editor = .add }
+                    } footer: { Text("Times use the robot’s time zone. Saving a schedule does not start cleaning immediately.") }
                 }
-                Section {
-                    Button { editor = .add } label: { Label("Add schedule", systemImage: "plus").foregroundStyle(store.canEditSchedule ? Color.teal : Color.secondary) }
-                        .disabled(!store.canEditSchedule)
-                } footer: { Text("Times use the robot’s time zone. Saving a schedule does not start cleaning immediately.") }
+            } else {
+                AddScheduleButton { editor = .add }.disabled(true)
             }
             Section { LabeledContent("Time zone", value: store.serverInfo?.timezone ?? "Robot’s configured time zone") }
         }
@@ -191,6 +158,48 @@ private enum Gen3Editor: Identifiable {
         case .add: return "add"
         case .edit(let index, let event): return "edit-\(index)-\(event.day)-\(event.startTime)-\(event.mode)-\(event.boundaryId ?? "")"
         }
+    }
+}
+
+private struct AddScheduleButton: View {
+    @EnvironmentObject private var store: AppStore
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            Label("Add schedule", systemImage: "plus")
+                .foregroundStyle(store.canEditSchedule ? Color.teal : Color.secondary)
+        }
+        .disabled(!store.canEditSchedule)
+        .accessibilityIdentifier("add-schedule")
+    }
+}
+
+private struct ScheduleGate: View {
+    @EnvironmentObject private var store: AppStore
+    var body: some View {
+        if store.robot?.connected != true {
+            Text("Connect the robot to view or change its schedule.").foregroundStyle(.secondary)
+        } else if !store.scheduleReady {
+            Section {
+                if store.scheduleLoading {
+                    ProgressView("Loading schedule…")
+                    Text("Checking the robot’s saved times before changes are available.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                } else {
+                    Label(store.scheduleError == nil ? (store.scheduleLoaded ? "Schedule needs refreshing" : "Schedule not loaded") : "Schedule unavailable", systemImage: "exclamationmark.arrow.trianglehead.2.clockwise.rotate.90")
+                    Text(store.scheduleError ?? "Saved times will appear after the robot answers. Schedule changes are unavailable until then.")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                    Button("Try again") { store.loadSchedule() }.disabled(store.robot?.connected != true)
+                }
+            }
+            .accessibilityIdentifier(store.scheduleLoading ? "schedule-loading" : (store.scheduleError != nil ? "schedule-error" : "schedule-incomplete"))
+        }
+    }
+}
+
+private extension AppStore {
+    var scheduleReady: Bool {
+        robot?.connected == true && !scheduleLoading && scheduleError == nil && scheduleLoaded && !scheduleNeedsRefresh
     }
 }
 
