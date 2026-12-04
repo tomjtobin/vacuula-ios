@@ -1,6 +1,6 @@
 # VAC-5 — Modifico uno schedule del D7
 
-Status: ready  
+Status: done  
 Branch: `story/VAC-5-edit-d7-schedule`
 
 ## Storia

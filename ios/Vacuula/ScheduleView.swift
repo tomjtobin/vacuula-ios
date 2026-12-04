@@ -99,9 +99,16 @@ struct ScheduleView: View {
     }
 }
 
+private struct Gen3EditTarget: Identifiable {
+    let index: Int
+    let event: Gen3ScheduleEvent
+    var id: String { "\(index)-\(event.day)-\(event.startTime)-\(event.mode)-\(event.boundaryId ?? "")" }
+}
+
 struct Gen3ScheduleContent: View {
     @EnvironmentObject private var store: AppStore
     @State private var adding = false
+    @State private var editing: Gen3EditTarget?
     @State private var deleting: Int?
     var body: some View {
         Group {
@@ -142,8 +149,14 @@ struct Gen3ScheduleContent: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(event.startTime).font(.title2.bold()).monospacedDigit()
                                 Text(event.summary).font(.subheadline).foregroundStyle(.secondary)
-                                Button(role: .destructive) { deleting = index } label: { Label("Delete", systemImage: "trash") }
-                                    .disabled(!store.canEditSchedule)
+                                HStack {
+                                    Button("Edit") { editing = Gen3EditTarget(index: index, event: event) }
+                                        .disabled(!store.canEditSchedule)
+                                        .accessibilityIdentifier("edit-schedule-\(index)")
+                                    Spacer()
+                                    Button(role: .destructive) { deleting = index } label: { Label("Delete", systemImage: "trash") }
+                                        .disabled(!store.canEditSchedule)
+                                }
                             }.padding(.vertical, 4)
                         }
                     }
@@ -157,6 +170,7 @@ struct Gen3ScheduleContent: View {
             Section { LabeledContent("Time zone", value: store.serverInfo?.timezone ?? "Robot’s configured time zone") }
         }
         .sheet(isPresented: $adding) { NavigationStack { Gen3ScheduleEditor() } }
+        .sheet(item: $editing) { target in NavigationStack { Gen3ScheduleEditor(editing: target.event, index: target.index) } }
         .confirmationDialog("Delete this scheduled clean?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) {
             Button("Delete schedule", role: .destructive) {
                 if let index = deleting, store.gen3Events.indices.contains(index) {
@@ -173,17 +187,31 @@ struct Gen3ScheduleContent: View {
 struct Gen3ScheduleEditor: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
-    @State private var time = Calendar.current.date(from: DateComponents(year: 2001, month: 1, day: 1, hour: 9))!
-    @State private var day = 1
-    @State private var mode = 1
+    var editing: Gen3ScheduleEvent? = nil
+    var index: Int? = nil
+    @State private var time: Date
+    @State private var day: Int
+    @State private var mode: Int
     @State private var floors = [FloorMap]()
     @State private var mapID = ""
     @State private var rooms = [Boundary]()
-    @State private var roomID = ""
+    @State private var roomID: String
     @State private var roomsLoading = false
     @State private var error: String?
     @State private var saving = false
     private let days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+    init(editing: Gen3ScheduleEvent? = nil, index: Int? = nil) {
+        self.editing = editing
+        self.index = index
+        let parts = (editing?.startTime ?? "09:00").split(separator: ":")
+        let hour = Int(parts.first ?? "9") ?? 9
+        let minute = parts.count > 1 ? Int(parts[1]) ?? 0 : 0
+        _time = State(initialValue: Calendar.current.date(from: DateComponents(year: 2001, month: 1, day: 1, hour: hour, minute: minute)) ?? Date())
+        _day = State(initialValue: editing?.day ?? 1)
+        _mode = State(initialValue: editing?.mode == 2 ? 2 : 1)
+        _roomID = State(initialValue: editing?.boundaryId ?? "")
+    }
     var body: some View {
         Form {
             Section {
@@ -203,13 +231,23 @@ struct Gen3ScheduleEditor: View {
                         Picker("Room", selection: $roomID) {
                             Text("Whole map").tag("")
                             ForEach(rooms) { room in Text(room.name.isEmpty ? "Unnamed room" : room.name).tag(room.id) }
+                            if !roomID.isEmpty, !rooms.contains(where: { $0.id == roomID }) {
+                                Text(missingRoomTitle).tag(roomID)
+                            }
                         }
+                        .accessibilityIdentifier("schedule-room")
                     }
                 }
-            } footer: { Text("This robot cleans one room at a time. Leave the room empty to clean the whole home.") }
+            } footer: {
+                if !roomID.isEmpty, !roomsLoading, !rooms.contains(where: { $0.id == roomID }) {
+                    Text("That room is no longer on the map.")
+                } else {
+                    Text("This robot cleans one room at a time. Leave the room empty to clean the whole home.")
+                }
+            }
             if let error { Section { Text(error).foregroundStyle(.red) } }
         }
-        .navigationTitle("New schedule")
+        .navigationTitle(editing == nil ? "New schedule" : "Edit schedule")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
@@ -220,25 +258,44 @@ struct Gen3ScheduleEditor: View {
         .task {
             guard let api = store.api, let robot = store.robot else { return }
             floors = (try? await api.maps(robot))?.filter { $0.canClean(generation: robot.type) } ?? []
+            if mapID.isEmpty, editing?.boundaryId?.isEmpty == false, let floor = floors.first { mapID = floor.id }
         }
         .task(id: mapID) { await loadRooms() }
     }
+    private var missingRoomTitle: String {
+        let name = editing?.boundaryName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return name.isEmpty ? "Saved room" : name
+    }
     private func loadRooms() async {
-        rooms = []; roomID = ""; roomsLoading = false
+        let preserved = roomID
+        rooms = []; roomsLoading = false
         guard let floor = floors.first(where: { $0.id == mapID }), let robot = store.robot, let api = store.api else { return }
         roomsLoading = true
         defer { if !Task.isCancelled { roomsLoading = false } }
         rooms = (try? await api.boundaries(robot, map: floor).filter(\.isRoom)) ?? []
+        if preserved.isEmpty || rooms.contains(where: { $0.id == preserved }) || editing != nil {
+            roomID = preserved
+        } else {
+            roomID = ""
+        }
     }
     private func save() async {
         saving = true; error = nil
         defer { saving = false }
         let components = Calendar.current.dateComponents([.hour, .minute], from: time)
         let text = String(format: "%02d:%02d", components.hour ?? 0, components.minute ?? 0)
-        let event = Gen3ScheduleEvent(day: day, startTime: text, mode: mode, boundaryId: roomID.isEmpty ? nil : roomID)
+        let chosen = rooms.first { $0.id == roomID }
+        let event = Gen3ScheduleEvent(day: day, startTime: text, mode: mode, boundaryId: roomID.isEmpty ? nil : roomID, boundaryName: chosen?.name)
         do {
             try event.validate()
-            if await store.saveGen3Schedule(store.gen3Events + [event]) { dismiss() }
+            let events: [Gen3ScheduleEvent]
+            if let editing, let index {
+                events = try Gen3ScheduleEvent.replacing(store.gen3Events, index: index, original: editing, with: event)
+            } else {
+                events = store.gen3Events + [event]
+            }
+            _ = await store.saveGen3Schedule(events)
+            dismiss()
         } catch { self.error = error.localizedDescription }
     }
 }

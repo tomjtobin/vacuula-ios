@@ -71,6 +71,15 @@ struct ScheduleTests {
         let decoded = try Gen3Schedule.decode(Data(#"{"data":{"enabled":false,"events":[{"day":1,"startTime":"09:05","mode":1,"boundary":{"id":"kitchen","name":"Kitchen"}}]}}"#.utf8))
         #expect(!decoded.enabled)
         #expect(decoded.events.first?.boundaryId == "kitchen")
+        #expect(decoded.events.first?.boundaryName == "Kitchen")
+        #expect(decoded.events.first?.summary.contains("Kitchen") == true)
         #expect(home.summary.contains("Whole home"))
+        let renamed = Gen3ScheduleEvent(day: 1, startTime: "09:05", mode: 1, boundaryId: "kitchen", boundaryName: "Cook room")
+        #expect(Gen3ScheduleEvent.sameList([decoded.events[0]], [renamed]))
+        let other = Gen3ScheduleEvent(day: 2, startTime: "07:00", mode: 1)
+        let edited = Gen3ScheduleEvent(day: 3, startTime: "10:15", mode: 2, boundaryId: "hall")
+        let replaced = try Gen3ScheduleEvent.replacing([other, home], index: 1, original: home, with: edited)
+        #expect(replaced == [other, edited])
+        #expect(throws: (any Error).self) { try Gen3ScheduleEvent.replacing([other, other], index: 0, original: home, with: edited) }
     }
 }
