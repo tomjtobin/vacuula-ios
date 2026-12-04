@@ -79,13 +79,8 @@ final class VacuulaUITests: XCTestCase {
         XCTAssertTrue(recent.label.contains("min"))
         capture("Home Recent Cleans")
         app.tabBars.buttons["Schedule"].tap()
-        let scheduled = app.buttons["scheduled-recent-preview-cancelled"]
-        for _ in 0..<3 { if scheduled.isHittable { break }; app.swipeUp() }
-        XCTAssertTrue(scheduled.waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["scheduled-recent-preview-done"].exists)
-        capture("Scheduled Runs")
-        scheduled.tap()
-        XCTAssertTrue(app.navigationBars["Clean details"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["add-schedule"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Scheduled runs"].exists)
     }
 
     func testDirtBinErrorExplainsAttentionBeforeControls() throws {
@@ -161,7 +156,11 @@ final class VacuulaUITests: XCTestCase {
         app.buttons["schedule-day-tue"].tap()
         app.buttons["save-schedule"].tap()
         XCTAssertTrue(app.staticTexts["Mon, Tue"].waitForExistence(timeout: 5))
-        app.buttons["Delete"].tap()
+        app.buttons["Edit"].tap()
+        let remove = app.buttons["delete-schedule"]
+        XCTAssertTrue(remove.waitForExistence(timeout: 5))
+        for _ in 0..<6 where !remove.isHittable { app.swipeUp() }
+        remove.tap()
         app.buttons["Delete schedule"].tap()
         XCTAssertTrue(app.staticTexts["No scheduled cleans"].waitForExistence(timeout: 5))
     }
