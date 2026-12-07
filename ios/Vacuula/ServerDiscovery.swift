@@ -11,7 +11,7 @@ final class ServerDiscovery: NSObject, @preconcurrency NetServiceDelegate {
     private var failure: String?
     private var ready = false
 
-    func scan() async throws -> [ServerIdentity] {
+    func scan(startupAttempts: Int = 100, browse: Duration = .seconds(5)) async throws -> [ServerIdentity] {
         stop(); services.removeAll(); resolved.removeAll(); failure = nil; ready = false
         let browser = NWBrowser(for: .bonjour(type: "_vacuula._tcp", domain: "local."), using: .tcp)
         self.browser = browser
@@ -46,13 +46,13 @@ final class ServerDiscovery: NSObject, @preconcurrency NetServiceDelegate {
         browser.start(queue: .main)
         defer { stop() }
         // Permission or browser startup delays must not be mistaken for an empty network.
-        for _ in 0..<100 {
+        for _ in 0..<startupAttempts {
             if ready || failure != nil { break }
             try await Task.sleep(for: .milliseconds(200))
         }
         if let failure { throw ClientError.message(failure) }
         guard ready else { throw ClientError.message("Discovery hasn’t started. Check local network access in Settings, then try again.") }
-        try await Task.sleep(for: .seconds(5))
+        try await Task.sleep(for: browse)
         if let failure { throw ClientError.message(failure) }
         // Give already discovered services a bounded chance to finish resolution.
         for _ in 0..<15 where resolved.count < services.count {
@@ -81,13 +81,28 @@ final class ServerDiscovery: NSObject, @preconcurrency NetServiceDelegate {
     }
     func netServiceDidResolveAddress(_ sender: NetService) {
         guard services[sender.name + sender.type + sender.domain] === sender else { return }
-        guard let host = sender.hostName, sender.port > 0 else { return }
+        let named = sender.hostName.map { $0.hasSuffix(".") ? String($0.dropLast()) : $0 }
+        guard let host = Self.numericIPv4(sender) ?? named, sender.port > 0 else { return }
         var parts = URLComponents(); parts.scheme = "http"
-        parts.host = host.hasSuffix(".") ? String(host.dropLast()) : host
+        parts.host = host
         parts.port = sender.port
         guard let url = parts.url else { return }
         resolved[sender.name + sender.type + sender.domain] = ServerIdentity(origin: url, name: sender.name,
             serviceName: sender.name, serviceType: sender.type, serviceDomain: sender.domain)
+    }
+    private static func numericIPv4(_ service: NetService) -> String? {
+        for data in service.addresses ?? [] {
+            let address = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> String? in
+                guard let sockaddr = raw.baseAddress?.assumingMemoryBound(to: sockaddr.self),
+                      sockaddr.pointee.sa_family == sa_family_t(AF_INET) else { return nil }
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                guard getnameinfo(sockaddr, socklen_t(data.count), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { return nil }
+                let text = String(cString: host)
+                return text.isEmpty ? nil : text
+            }
+            if let address { return address }
+        }
+        return nil
     }
     func stop() {
         browser?.browseResultsChangedHandler = nil; browser?.stateUpdateHandler = nil

@@ -62,6 +62,10 @@ public struct VacuulaAPI: Sendable {
     }
     public func maps(_ robot: Robot) async throws -> [FloorMap] { try JSONDecoder().decode([FloorMap].self, from: await data(["robot", robot.id, "maps"])) }
     public func boundaries(_ robot: Robot, map: FloorMap) async throws -> [Boundary] {
+        if robot.type == "neato.gen3" {
+            let payload: [String: Any] = ["cmd": "getMapBoundaries", "params": ["mapId": map.id]]
+            return try Boundary.decodeGen3Command(await data(["robot", robot.id, "command"], payload: payload, timeout: 40))
+        }
         guard robot.type == "neato.gen4" else { throw ClientError.message("Room selection for this model is coming in a later version.") }
         return try JSONDecoder().decode([Boundary].self, from: await data(["robot", robot.id, "maps", map.id, "boundaries"]))
     }

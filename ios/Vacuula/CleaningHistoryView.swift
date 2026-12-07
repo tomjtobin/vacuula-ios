@@ -7,8 +7,8 @@ struct CleaningHistoryView: View {
     private var records: [CleaningRecord] { scheduledOnly ? store.cleaningHistory.filter(\.isScheduled) : store.cleaningHistory }
     var body: some View {
         List {
-            if store.robot?.type != "neato.gen4" {
-                ContentUnavailableView("History unavailable", systemImage: "clock", description: Text("Cleaning history is currently available for Gen4 robots."))
+            if store.robot?.type != "neato.gen4" && store.robot?.type != "neato.gen3" {
+                ContentUnavailableView("History unavailable", systemImage: "clock", description: Text("Cleaning history isn’t available for this robot."))
             } else {
                 if store.historyLoading { ProgressView("Loading cleaning history…") }
                 if let error = store.historyError {
@@ -38,7 +38,7 @@ struct CleaningHistoryView: View {
                                 NavigationLink {
                                     CleaningRecordView(record: record)
                                 } label: {
-                                    CleaningRecordRow(record: record, estimate: store.requestedAreas[record.id], unavailableReason: store.areaUnavailableReason(record))
+                                    CleaningRecordRow(record: record, estimate: store.requestedAreas[record.id], unavailableReason: store.areaUnavailableReason(record), showsCoverage: store.robot?.type != "neato.gen3")
                                 }.accessibilityIdentifier("cleaning-record-" + record.id)
                             }
                         }
@@ -62,6 +62,7 @@ struct CleaningRecordRow: View {
     let record: CleaningRecord
     let estimate: RequestedAreaEstimate?
     let unavailableReason: String
+    var showsCoverage = true
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let date = record.startDate { Text(date.formatted(date: .abbreviated, time: .shortened)).font(.headline) }
@@ -69,11 +70,13 @@ struct CleaningRecordRow: View {
             Label(record.outcome + " · " + record.source, systemImage: record.sourceSymbol)
                 .font(.subheadline).foregroundStyle(.secondary)
             Text(areaText(record.squareFeet) + " · " + durationText(record.timing?.duration)).font(.subheadline)
-            if let percent = estimate?.percentage(cleanedSquareMetres: record.squareMetres) {
-                Text(percentText(percent) + " estimated coverage").font(.footnote).foregroundStyle(.secondary)
-            } else {
-                Text(unavailableReason)
-                    .font(.footnote).foregroundStyle(.secondary)
+            if showsCoverage {
+                if let percent = estimate?.percentage(cleanedSquareMetres: record.squareMetres) {
+                    Text(percentText(percent) + " estimated coverage").font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    Text(unavailableReason)
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
             }
         }.padding(.vertical, 4)
     }
@@ -84,9 +87,9 @@ struct RecentRunsSection: View {
     var scheduledOnly = false
     private var records: [CleaningRecord] { scheduledOnly ? store.cleaningHistory.filter(\.isScheduled) : store.cleaningHistory }
     var body: some View {
-        if store.robot?.type == "neato.gen4" {
+        if store.robot?.type == "neato.gen4" || store.robot?.type == "neato.gen3" {
             Section {
-                if store.historyLoading && !store.historyLoaded { ProgressView("Loading previous cleans…") }
+                if !store.historyLoaded && store.historyError == nil { ProgressView("Loading previous cleans…") }
                 else if let error = store.historyError {
                     Text(error).font(.subheadline).foregroundStyle(.secondary)
                     Button("Try again") { Task { await store.refreshHistory() } }
@@ -94,7 +97,7 @@ struct RecentRunsSection: View {
                 else if records.isEmpty { Text(scheduledOnly ? "No scheduled runs recorded yet." : "No previous cleans recorded yet.").foregroundStyle(.secondary) }
                 ForEach(Array(records.prefix(3))) { record in
                     NavigationLink { CleaningRecordView(record: record) } label: {
-                        CleaningRecordRow(record: record, estimate: store.requestedAreas[record.id], unavailableReason: store.areaUnavailableReason(record))
+                        CleaningRecordRow(record: record, estimate: store.requestedAreas[record.id], unavailableReason: store.areaUnavailableReason(record), showsCoverage: store.robot?.type != "neato.gen3")
                     }.accessibilityIdentifier((scheduledOnly ? "scheduled-recent-" : "home-recent-") + record.id)
                 }
                 NavigationLink { CleaningHistoryView(scheduledOnly: scheduledOnly) } label: {
@@ -122,6 +125,7 @@ struct CleaningRecordView: View {
                     .accessibilityIdentifier("run-cleaned-area")
                 LabeledContent("Battery used", value: record.batteryUsed.map { percentText($0) } ?? "Unavailable")
             }
+            if store.robot?.type != "neato.gen3" {
             Section {
                 if let estimate = store.requestedAreas[record.id] {
                     if let percent = estimate.percentage(cleanedSquareMetres: record.squareMetres) {
@@ -136,6 +140,7 @@ struct CleaningRecordView: View {
                 }
             } header: { Text("Requested area") } footer: {
                 Text("Estimated from the current saved map’s free space, excluding no-go areas and limited to requested rooms when known. Historical requests may have used different maps or room boundaries. Reported passes can overlap, so estimates may exceed 100%. A cancelled clean remains cancelled.")
+            }
             }
             Section("Cleaning segments") {
                 ForEach(Array((record.runs ?? []).enumerated()), id: \.offset) { index, pass in

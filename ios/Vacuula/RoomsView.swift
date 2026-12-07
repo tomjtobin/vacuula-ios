@@ -31,6 +31,81 @@ struct RoomsView: View {
     }
 }
 
+struct StartCleaningSheet: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+
+    private var rooms: [Boundary] { store.cleanableRooms }
+    private var waiting: Bool { !store.roomsReady && store.roomsError == nil && rooms.isEmpty }
+    private var block: RoomCleanBlock? {
+        guard !waiting, store.roomsError == nil else { return nil }
+        return RoomCleanReadiness.block(hasActiveMap: store.activeMap != nil, roomCount: rooms.count, docked: store.state?.docked == true, activity: store.roomCleanActivity)
+    }
+    private var roomChoiceEnabled: Bool { block == nil && store.activeMap != nil && store.canControl }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button {
+                        dismiss()
+                        store.perform(.start)
+                    } label: {
+                        Label("Entire map", systemImage: "map")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(minHeight: 44)
+                    }
+                    .disabled(!store.canControl || store.state?.commands.contains(.start) != true)
+                    .accessibilityIdentifier("clean-entire-map")
+                } footer: {
+                    Text("Cleans the whole floor. Power and navigation come from Cleaning options.")
+                }
+                Section {
+                    if waiting {
+                        ProgressView("Loading rooms…")
+                    } else if let error = store.roomsError {
+                        Text(error).foregroundStyle(.secondary)
+                    } else if rooms.isEmpty || block == .mapInactive || block == .noRooms {
+                        Text(block?.explanation ?? "No rooms configured. Add cleaning zones in the web app.")
+                            .foregroundStyle(.secondary)
+                        if !store.demo, let url = store.server?.origin.appendingPathComponent("web/map") {
+                            Link("Configure rooms in web app", destination: url)
+                        }
+                    } else {
+                        ForEach(rooms) { room in
+                            Button {
+                                guard let map = store.activeMap else { return }
+                                dismiss()
+                                store.perform(.start, map: map, zones: [room.id])
+                            } label: {
+                                Label(room.name.isEmpty ? "Unnamed room" : room.name, systemImage: "square.dashed")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .frame(minHeight: 44)
+                            }
+                            .disabled(!roomChoiceEnabled)
+                            .accessibilityIdentifier("clean-room.\(room.id)")
+                        }
+                    }
+                } header: { Text("One room") } footer: {
+                    if let block, rooms.isEmpty == false, block != .mapInactive, block != .noRooms {
+                        Text(block.explanation)
+                    } else if !rooms.isEmpty && block == nil {
+                        Text("Only that room is cleaned.")
+                    }
+                }
+            }
+            .navigationTitle("Start cleaning")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
 struct FloorDetailView: View {
     @EnvironmentObject private var store: AppStore
     let map: FloorMap
@@ -84,7 +159,9 @@ struct FloorDetailView: View {
                     } else {
                         ForEach(rooms) { room in
                             Button {
-                                if selected.contains(room.id) { selected.remove(room.id) } else { selected.insert(room.id) }
+                                if store.robot?.type == "neato.gen3" {
+                                    selected = selected == Set([room.id]) ? [] : [room.id]
+                                } else if selected.contains(room.id) { selected.remove(room.id) } else { selected.insert(room.id) }
                             } label: {
                                 HStack {
                                     Text(room.name.isEmpty ? "Unnamed room" : room.name).foregroundStyle(.primary)
@@ -95,8 +172,12 @@ struct FloorDetailView: View {
                                 .disabled(store.pending != nil)
                         }
                     }
-                } header: { Text("Rooms") }
-                if !rooms.isEmpty {
+                } header: { Text("Rooms") } footer: {
+                    if let activity = store.roomCleanActivity {
+                        Text(RoomCleanBlock.busy(activity).explanation)
+                    }
+                }
+                if !rooms.isEmpty, store.roomCleanActivity == nil {
                     Section {
                         Button { store.perform(.start, map: map, zones: selected) } label: {
                             Label(selected.isEmpty ? "Select rooms to clean" : "Clean selected rooms", systemImage: "play.fill")
@@ -106,6 +187,7 @@ struct FloorDetailView: View {
                     } footer: {
                         if !map.canClean(generation: store.robot?.type ?? "") { Text("Activate this map in the web app before cleaning its rooms.") }
                         else if store.state?.docked != true { Text("Place the robot on its base before starting room cleaning.") }
+                        else if store.robot?.type == "neato.gen3" { Text("This robot cleans one room at a time. Power and navigation come from the Robot tab.") }
                         else { Text("Uses the power and navigation options selected in Robot.") }
                     }
                 }

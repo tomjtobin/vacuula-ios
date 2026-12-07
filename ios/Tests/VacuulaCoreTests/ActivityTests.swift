@@ -21,12 +21,13 @@ struct ActivityTests {
     @Test func optionalContextAndInvalidDatesRemainReadable() throws {
         let event = try JSONDecoder().decode(RobotNotification.self, from: Data("{\"id\":1,\"robot\":\"robot-a\",\"message_code\":\"new_future_message\",\"received_at\":\"invalid\"}".utf8))
         #expect(event.date == nil)
-        #expect(event.presentation.title == "Robot update")
+        #expect(event.presentation.title == "New Future Message")
+        #expect(event.presentation.detail.contains("current status"))
         #expect(!event.presentation.attention)
         #expect(item(2).date != nil)
         #expect(item(3, code: "nav_floorplan_zone_unreachable").presentation.detail.contains("selected room"))
     }
-    @Test func scheduleOutcomesAndMapFailuresHaveDifferentMeaning() {
+    @Test func scheduleOutcomesAndMapFailuresHaveDifferentMeaning() throws {
         #expect(!item(1).presentation.attention)
         let offbase = item(2, code: "routine_cleaning_start_offbase_error").presentation
         let battery = item(3, code: "routine_cleaning_start_low_battery_error").presentation
@@ -39,6 +40,21 @@ struct ActivityTests {
             #expect(text.detail.contains("current status"))
             #expect(!text.detail.contains("continues"))
         }
+        let finished = item(5, code: "clean_done").presentation
+        #expect(finished.title == "Cleaning finished")
+        #expect(!finished.attention)
+        let low = item(6, code: "batt_low").presentation
+        #expect(low.attention)
+        #expect(low.title != item(1).presentation.title)
+        let home = item(7, code: "clean_completed_to_start").presentation
+        #expect(home.title.contains("base"))
+        let stuck = item(8, code: "nav_stuck").presentation
+        #expect(stuck.attention)
+        let named = RobotNotification(id: 9, robot: "robot-a", messageCode: "maint_brush_stuck", payload: ["room": .string("Kitchen")], receivedAt: "2026-10-18T20:00:00Z")
+        #expect(named.presentation.detail.contains("Kitchen"))
+        let state = try RobotState.decode(Data(#"{"state":4,"action":1,"error":"maint_brush_stuck","alert":"none","details":{"isDocked":false,"isCharging":false,"charge":40},"availableCommands":{"start":false}}"#.utf8), generation: "neato.gen3")
+        #expect(state.title == "Brush is stuck")
+        #expect(state.primaryIssue?.detail.contains("brush") == true)
     }
     @Test func mergingHistoryAndSSEDeduplicatesAndSortsWithoutMixingRobots() {
         var feed = ActivityTimeline()
@@ -60,6 +76,27 @@ struct ActivityTests {
         #expect(restored.unreadCount == 1)
         restored.markRead(2)
         #expect(restored.unreadCount == 0)
+    }
+    @Test func liveStatusChangesBecomeReadableEvents() {
+        let idle = RobotState(state: "idle", action: "invalid", battery: 80, docked: true, charging: true, commands: [], errors: [])
+        let cleaning = RobotState(state: "busy", action: "cleaning", battery: 70, docked: false, charging: false, commands: [], errors: [])
+        let docking = RobotState(state: "busy", action: "docking", battery: 40, docked: false, charging: false, commands: [], errors: [])
+        let paused = RobotState(state: "paused", action: "cleaning", battery: 60, docked: false, charging: false, commands: [], errors: [])
+        let stuck = RobotState(state: "error", action: "cleaning", battery: 40, docked: false, charging: false, commands: [], errors: ["maint_brush_stuck"])
+        #expect(ObservedActivity.code(from: idle, to: cleaning) == "cleaning_started")
+        #expect(ObservedActivity.code(from: cleaning, to: docking) == "returning_to_base")
+        #expect(ObservedActivity.code(from: docking, to: idle) == "clean_done")
+        #expect(ObservedActivity.code(from: paused, to: idle) == "clean_done")
+        #expect(ObservedActivity.code(from: cleaning, to: stuck) == "maint_brush_stuck")
+        #expect(RobotEventCopy.activity(code: "cleaning_started", room: nil).title == "Cleaning started")
+        #expect(RobotEventCopy.activity(code: "returning_to_base", room: nil).title == "Returning to base")
+    }
+    @Test func reconnectHistoryDoesNotBecomeASystemNotice() {
+        let recent = RobotNotification(id: 4, robot: "robot-a", messageCode: "clean_done", receivedAt: ISO8601DateFormatter().string(from: Date()))
+        #expect(SystemEventNotice.live(item: recent, wasNew: true, historyReady: true)?.title == "Cleaning finished")
+        #expect(SystemEventNotice.live(item: recent, wasNew: false, historyReady: true) == nil)
+        #expect(SystemEventNotice.live(item: recent, wasNew: true, historyReady: false) == nil)
+        #expect(SystemEventNotice.live(item: item(8), wasNew: true, historyReady: true) == nil)
     }
     @Test func malformedNotificationCannotBeTreatedAsStatusOrHistory() {
         #expect(throws: (any Error).self) {

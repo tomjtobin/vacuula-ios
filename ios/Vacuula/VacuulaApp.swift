@@ -1,10 +1,17 @@
 import SwiftUI
+import UserNotifications
 import VacuulaCore
 
 @main
 struct VacuulaApp: App {
-    @StateObject private var store = AppStore()
+    @StateObject private var store: AppStore
     @Environment(\.scenePhase) private var scenePhase
+    init() {
+        let store = AppStore()
+        _store = StateObject(wrappedValue: store)
+        SystemAlerts.shared.store = store
+        UNUserNotificationCenter.current().delegate = SystemAlerts.shared
+    }
     var body: some Scene {
         WindowGroup {
             RootView()
@@ -20,8 +27,12 @@ struct VacuulaApp: App {
                     }
                 }
                 .onChange(of: scenePhase) { _, phase in
-                    if phase == .active { store.resume() }
-                    else if phase == .background { store.suspend() }
+                    if phase == .active {
+                        store.endBackgroundHold()
+                        store.resume()
+                    } else if phase == .background {
+                        store.holdSessionWhileBackgrounded()
+                    }
                 }
         }
     }
@@ -90,7 +101,7 @@ struct ConnectionView: View {
                     VStack(spacing: 8) {
                         Text(store.connection == .searching ? "Finding your server" : "Connecting to Vacuula")
                             .font(.title2.bold())
-                        Text(store.connection == .searching ? "Keep iPhone on the same Wi-Fi network as the server." : "Checking the server and loading your robots.")
+                        Text(store.connectionDetail ?? (store.connection == .searching ? "Keep iPhone on the same Wi-Fi network as the server." : "Checking the server and loading your robots."))
                             .foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
                     ProgressView().accessibilityLabel("Connecting")
@@ -126,6 +137,31 @@ struct ConnectionView: View {
                     }
                     if let error = store.connectionMessage { Section { Text(error).foregroundStyle(.secondary) } }
                 }
+            case .unreachable:
+                Form {
+                    Section {
+                        Text("The server didn’t answer.")
+                        ForEach(SavedServerAddresses.Kind.allCases, id: \.self) { kind in
+                            if let error = store.routeErrors[kind] {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(kind.title)
+                                    Text(error).font(.subheadline).foregroundStyle(.secondary)
+                                }
+                                .accessibilityIdentifier("route-error-\(kind.rawValue)")
+                            }
+                        }
+                    }
+                    Section {
+                        SavedAddressField(kind: .home)
+                        SavedAddressField(kind: .vpn)
+                    } footer: {
+                        Text("Correct either address, then try again. Changing the home address keeps the VPN address.")
+                    }
+                    Section {
+                        Button("Try again", systemImage: "arrow.clockwise") { store.retrySavedRoutes() }
+                        Button("Search this network", systemImage: "network") { store.findServers() }
+                    }
+                }
             case .failed:
                 ContentUnavailableView {
                     Label("Discovery unavailable", systemImage: "wifi.exclamationmark")
@@ -151,6 +187,7 @@ struct ConnectionView: View {
 struct RobotView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var choosingClean = false
     var body: some View {
         GeometryReader { geometry in
             let compact = geometry.size.height < 740 && !dynamicTypeSize.isAccessibilitySize
@@ -197,6 +234,9 @@ struct RobotView: View {
                                 }
                                 if let pending = store.pending {
                                     ProgressView(pending).font(.subheadline)
+                                        .accessibilityIdentifier(store.startingRoomName == nil ? "robot-pending" : "starting-room")
+                                } else if robot.connected && store.refreshing && !store.isFresh {
+                                    Text("Checking status").font(.footnote).foregroundStyle(.secondary)
                                 } else if robot.connected && !store.isFresh {
                                     Label("Refresh to check the latest status", systemImage: "arrow.clockwise")
                                         .font(.footnote).foregroundStyle(.secondary)
@@ -220,15 +260,21 @@ struct RobotView: View {
                                 } else if state.commands.contains(.resume) {
                                     primary("Resume cleaning", symbol: "play.fill", action: .resume)
                                 } else {
-                                    primary("Start cleaning", symbol: "play.fill", action: .start)
+                                    CleaningActionButton(title: "Start cleaning", symbol: "play.fill",
+                                                         enabled: store.canControl && store.state?.commands.contains(.start) == true) {
+                                        choosingClean = true
+                                    }
                                 }
                                 if state.commands.contains(.stop) {
-                                    Button(role: .destructive) { store.perform(.stop) } label: { Label("Stop cleaning", systemImage: "stop.fill").frame(maxWidth: .infinity, minHeight: 44) }
-                                        .buttonStyle(.bordered).disabled(!store.canControl)
+                                    CleaningActionButton(title: "Stop cleaning", symbol: "stop.fill", kind: .quiet, role: .destructive, enabled: store.canControl) {
+                                        store.perform(.stop)
+                                    }
                                 }
                                 if !state.docked {
-                                    Button { store.perform(.returnToBase) } label: { Label("Return to base", systemImage: "house.fill").frame(maxWidth: .infinity, minHeight: 44) }
-                                        .buttonStyle(.bordered).disabled(!store.canControl || !(state.commands.contains(.returnToBase) || state.commands.contains(.pause)))
+                                    CleaningActionButton(title: "Return to base", symbol: "house.fill", kind: .quiet,
+                                                         enabled: store.canControl && (state.commands.contains(.returnToBase) || state.commands.contains(.pause))) {
+                                        store.perform(.returnToBase)
+                                    }
                                 }
                             }
                         } footer: {
@@ -268,9 +314,8 @@ struct RobotView: View {
         }
         .navigationTitle(store.robot?.name.hasPrefix("gen4-") == true ? "Vacuula" : store.robot?.name ?? "Robot")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { Task { await store.refreshHistory() } }
-        .onChange(of: store.selectedID) { _, _ in Task { await store.refreshHistory() } }
         .refreshable { await store.refreshInventory(); await store.refresh(); await store.refreshHistory() }
+        .sheet(isPresented: $choosingClean) { StartCleaningSheet() }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button { store.openActivity() } label: {
@@ -293,22 +338,41 @@ struct RobotView: View {
 
 /// Give the symbol and title the same contrast in enabled and disabled states.
 struct CleaningActionButton: View {
+    enum Kind { case prominent, quiet }
     let title: String
     let symbol: String
+    var kind: Kind = .prominent
+    var role: ButtonRole? = nil
     let enabled: Bool
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
-            Label(title, systemImage: symbol)
-                .labelStyle(.titleAndIcon)
-                .foregroundStyle(enabled ? Color.white : Color.secondary)
-                .frame(maxWidth: .infinity, minHeight: 44)
+        Group {
+            if kind == .prominent {
+                control.buttonStyle(.borderedProminent)
+            } else {
+                control.buttonStyle(.bordered)
+            }
         }
-        .buttonStyle(.borderedProminent)
         .controlSize(.regular)
         .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.45)
     }
+    private var control: some View {
+        Button(role: role, action: action) {
+            Label(title, systemImage: symbol)
+                .labelStyle(.titleAndIcon)
+                .foregroundStyle(labelColor)
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .tint(enabled ? tint : Color.secondary)
+    }
+    private var labelColor: Color {
+        guard enabled else { return .secondary }
+        if kind == .quiet, role == .destructive { return .red }
+        return kind == .prominent ? .white : .primary
+    }
+    private var tint: Color { role == .destructive ? .red : .teal }
 }
 
 struct RobotArtwork: View {
@@ -328,6 +392,70 @@ struct RobotArtwork: View {
                     .overlay { Circle().stroke(.teal.opacity(0.5), lineWidth: 2).padding(7) }
                 Image(systemName: charging ? "bolt.fill" : "power").font(.system(size: 12, weight: .semibold)).foregroundStyle(.teal)
             }
+        }
+    }
+}
+
+private struct AddressProbe {
+    var failed: Bool
+    var detail: String
+}
+
+struct SavedAddressField: View {
+    @EnvironmentObject private var store: AppStore
+    let kind: SavedServerAddresses.Kind
+    @State private var draft = ""
+    @State private var loaded = false
+    @State private var checking = false
+    @State private var probe: AddressProbe?
+
+    var body: some View {
+        Group {
+            LabeledContent(kind.title) {
+                TextField("vacuula.local or 192.168.1.100", text: $draft)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .multilineTextAlignment(.trailing)
+                    .accessibilityIdentifier("saved-address-\(kind.rawValue)")
+                    .onSubmit { Task { await check() } }
+            }
+            .accessibilityLabel(kind == .home ? "Home address" : "VPN address")
+            Button(checking ? "Checking…" : "Check \(kind.title)") { Task { await check() } }
+                .disabled(store.demo || checking)
+                .accessibilityIdentifier("check-saved-address-\(kind.rawValue)")
+            if let probe {
+                Text(probe.detail)
+                    .font(.subheadline)
+                    .foregroundStyle(probe.failed ? Color.red : Color.secondary)
+                    .accessibilityIdentifier(probe.failed ? "saved-address-\(kind.rawValue)-error" : "saved-address-\(kind.rawValue)-ok")
+            }
+        }
+        .onAppear {
+            guard !loaded else { return }
+            loaded = true
+            draft = store.savedAddresses.text(kind)
+        }
+        .onChange(of: draft) { _, newValue in
+            guard loaded else { return }
+            store.updateSavedAddress(kind, text: newValue)
+            probe = nil
+        }
+    }
+
+    private func check() async {
+        let submitted = draft
+        store.updateSavedAddress(kind, text: submitted)
+        checking = true
+        probe = nil
+        defer { checking = false }
+        do {
+            _ = try await store.probeSavedAddress(kind)
+            guard draft == submitted else { return }
+            probe = AddressProbe(failed: false, detail: "Reachable")
+        } catch {
+            guard draft == submitted else { return }
+            probe = AddressProbe(failed: true, detail: error.localizedDescription)
         }
     }
 }
@@ -355,29 +483,45 @@ struct SettingsView: View {
             } header: { Text("Maps") } footer: {
                 Text("Choose the orientation that matches how you think of your rooms. Applies to all maps on this device.")
             }
-            Section("Server") {
+            Section {
                 LabeledContent("Name", value: store.server?.name ?? "Vacuula Server")
                     .accessibilityIdentifier("server-name")
-                LabeledContent("Address", value: store.server?.origin.host ?? "—")
+                LabeledContent("Connected", value: connectedServer)
+                    .accessibilityLabel(store.activeRoute == .vpn ? "Connected over VPN" : "Connected at home")
+                    .accessibilityIdentifier("connection-route")
                 if let version = store.serverInfo?.version { LabeledContent("Version", value: version) }
                 if let timezone = store.serverInfo?.timezone { LabeledContent("Time zone", value: timezone) }
+                SavedAddressField(kind: .home)
+                SavedAddressField(kind: .vpn)
                 Button("Find another server", systemImage: "network") { store.findServers() }.disabled(store.pending != nil || store.demo)
                 if !store.demo, let url = store.server?.origin.appendingPathComponent("web") { Link(destination: url) { Label("Open web app", systemImage: "safari") } }
+            } header: { Text("Server") } footer: {
+                Text(store.demo
+                    ? "Saved on this iPhone. Demo stores the addresses and does not contact them."
+                    : "Home is tried first, then the VPN address. Check confirms that an address answers and does not switch the connection. The app does not set up a VPN.")
             }
             if let robot = store.robot {
                 Section("Robot") {
                     LabeledContent("Name", value: robot.name)
                     LabeledContent("Serial number", value: robot.labelSerial ?? robot.id)
                     LabeledContent("Connection", value: robot.connected ? "Online" : "Offline")
-                    if robot.type == "neato.gen3" { Text("Gen3 support needs hardware validation.").font(.footnote).foregroundStyle(.secondary) }
                 }
             }
             Section {
-                Text("Vacuula connects directly to a server on the local network. Keep iPhone on the same Wi-Fi network as the server.")
+                Text("Allow local network access so Vacuula can find the server at home. A saved VPN address is used when you are away.")
                     .foregroundStyle(.secondary)
                 Button("Open app settings") { openURL(URL(string: UIApplication.openSettingsURLString)!) }
             } header: { Text("Local network") }
             Section { LabeledContent("App version", value: "\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0") (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"))") }
         }.navigationTitle("Settings")
+    }
+
+    private var connectedServer: String {
+        let host = store.server?.origin.host ?? "—"
+        switch store.activeRoute {
+        case .home: return "Home · \(host)"
+        case .vpn: return "VPN · \(host)"
+        case nil: return host
+        }
     }
 }

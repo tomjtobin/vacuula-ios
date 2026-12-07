@@ -38,6 +38,18 @@ struct HistoryTests {
         #expect(try record(start: "bad").timing?.duration == nil)
         #expect(try record(end: "2026-10-19T08:39:00Z").timing?.duration == nil)
     }
+    @Test func gen3RunBecomesACleaningRecord() throws {
+        let data = Data(#"[{"id":"run-1","robot":"D7-1","persistent_map":"map-1","run":{"status":"complete","launched_from":"schedule","mode":2,"navigation_mode":1,"start_at":"2026-11-20T07:00:00Z","end_at":"2026-11-20T07:40:00Z","run_charge_at_start":90,"run_charge_at_end":70,"cleaned_area":18.5,"is_docked":true,"picked_up_count":1}}]"#.utf8)
+        let records = try CleaningRecord.gen3Sessions(data, robot: "D7-1")
+        let record = try #require(records.first)
+        #expect(record.outcome == "Completed")
+        #expect(record.source == "Schedule")
+        #expect(record.isScheduled)
+        #expect(record.batteryUsed == 20)
+        #expect(record.squareMetres == 18.5)
+        #expect(record.timing?.duration == 2400)
+        #expect(record.floorplan == "map-1")
+    }
     @Test func cancelledRequestsAreNotUserFacingErrors() {
         #expect(RequestFailure.isCancellation(CancellationError()))
         #expect(RequestFailure.isCancellation(URLError(.cancelled)))

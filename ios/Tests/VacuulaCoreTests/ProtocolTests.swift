@@ -64,6 +64,14 @@ struct ProtocolTests {
         #expect(throws: (any Error).self) { try RobotCommand.build(.start, generation: "neato.gen3", mapID: "floor", zoneIDs: ["a", "b"]) }
         #expect(try RobotCommand.build(.stop, generation: "neato.gen4")["ability"] as? String == "cleaning.cancel")
         #expect(try RobotCommand.build(.stop, generation: "neato.gen3")["cmd"] as? String == "stopCleaning")
+        let room = try RobotCommand.build(.start, generation: "neato.gen3", mode: "eco", gentle: true, mapID: "floor", zoneIDs: ["kitchen"])
+        let params = try #require(room["params"] as? [String: Any])
+        #expect(room["cmd"] as? String == "startCleaning")
+        #expect(params["category"] as? Int == 4)
+        #expect(params["mode"] as? Int == 1)
+        #expect(params["navigationMode"] as? Int == 2)
+        #expect(params["mapId"] as? String == "floor")
+        #expect(params["boundaryId"] as? String == "kitchen")
     }
     @Test func testRLERejectsTruncationOverflowAndHugeDimensions() throws {
         func raster(_ width: Int, _ height: Int, _ rle: [[Int]]) throws -> MapRaster {
@@ -90,6 +98,10 @@ struct ProtocolTests {
         {"id":"d","name":"Invalid","type":"polygon","function":"cleaning","enabled":true,"vertices":[[0,0],[2,0],[1,1]]}]
         """.utf8)
         #expect(try JSONDecoder().decode([Boundary].self, from: data).filter(\.isRoom).map(\.id) == ["a"])
+        let gen3 = Data(#"{"result":"ok","data":{"boundaries":[{"id":"kitchen","name":"Kitchen","type":"polygon","vertices":[[0.1,0.1],[0.4,0.1],[0.4,0.4]],"enabled":true},{"id":"line","name":"Wall","type":"polyline","vertices":[[0,0],[1,1]],"enabled":true}]}}"#.utf8)
+        let zones = try Boundary.decodeGen3Command(gen3)
+        #expect(zones.filter(\.isRoom).map(\.id) == ["kitchen"])
+        #expect(zones.first { $0.id == "line" }?.function == "nogo")
     }
     @Test func testHTTP200DoesNotHideRobotRejection() throws {
         let response = try #require(HTTPURLResponse(url: URL(string: "http://vacuula.local")!, statusCode: 200, httpVersion: nil, headerFields: nil))

@@ -6,10 +6,11 @@ struct ActivityView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        ScrollViewReader { proxy in
         List {
             Section {
-                if store.robot?.type != "neato.gen4" {
-                    ContentUnavailableView("Activity isn’t available for this robot", systemImage: "bell.slash")
+                if store.robot?.type != "neato.gen4" && store.robot?.type != "neato.gen3" {
+                    ContentUnavailableView("Activity isn’t available for this robot", systemImage: "bell.slash", description: Text("Cleaning, maps, history and schedules still work. Notification activity is reported by newer robots."))
                 } else if store.activity.items.isEmpty {
                     if store.activityLoading {
                         ProgressView("Loading activity…")
@@ -17,7 +18,7 @@ struct ActivityView: View {
                         ContentUnavailableView("Activity unavailable", systemImage: "wifi.exclamationmark", description: Text(error))
                         Button("Try again") { Task { await store.refreshActivity() } }
                     } else {
-                        ContentUnavailableView("No activity yet", systemImage: "bell", description: Text("Scheduled cleans and robot alerts will appear here."))
+                        ContentUnavailableView("No activity yet", systemImage: "bell", description: Text("Start, finish, battery and problems show up here while Vacuula is connected."))
                             .accessibilityIdentifier("activity-empty")
                     }
                 } else {
@@ -26,7 +27,7 @@ struct ActivityView: View {
                         .accessibilityIdentifier("activity-unread-count")
                 }
             } footer: {
-                Text("Past events. Times are recorded by the server.")
+                Text("Events received while Vacuula is connected.")
             }
 
             if !store.activity.items.isEmpty {
@@ -36,6 +37,7 @@ struct ActivityView: View {
                             ActivityRow(item: item, unread: store.activity.isUnread(item))
                         }
                         .buttonStyle(.plain)
+                        .id(item.id)
                         .accessibilityHint(store.activity.isUnread(item) ? "Marks this event as read." : "")
                     }
                 }
@@ -69,6 +71,14 @@ struct ActivityView: View {
         }
         .refreshable { await store.refreshActivity() }
         .task { await store.refreshActivity() }
+        .onAppear { revealFocusedEvent(proxy) }
+        .onChange(of: store.focusedActivityID) { _, _ in revealFocusedEvent(proxy) }
+        }
+    }
+    private func revealFocusedEvent(_ proxy: ScrollViewProxy) {
+        guard let id = store.focusedActivityID else { return }
+        proxy.scrollTo(id, anchor: .center)
+        store.markActivityRead(id)
     }
 }
 

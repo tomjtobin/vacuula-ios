@@ -99,10 +99,62 @@ public struct CleaningRecord: Decodable, Identifiable, Sendable {
     }
 }
 
+private struct Gen3RunEnvelope: Decodable {
+    struct Run: Decodable {
+        let status: String?
+        let launched_from: String?
+        let mode: Int?
+        let navigation_mode: Int?
+        let start_at: String?
+        let end_at: String?
+        let run_charge_at_start: Double?
+        let run_charge_at_end: Double?
+        let time_in_suspended_cleaning: Double?
+        let time_in_error: Double?
+        let time_in_pause: Double?
+        let cleaned_area: Double?
+        let is_docked: Bool?
+        let picked_up_count: Int?
+    }
+    let id: String
+    let robot: String
+    let persistent_map: String?
+    let run: Run
+}
+
+extension CleaningRecord {
+    fileprivate init(gen3 envelope: Gen3RunEnvelope) {
+        let run = envelope.run
+        let status = run.status == "complete" ? "done" : (run.status ?? "")
+        let used: Double? = {
+            guard let start = run.run_charge_at_start, let end = run.run_charge_at_end else { return nil }
+            let value = start - end
+            return value.isFinite && (0...100).contains(value) ? value : nil
+        }()
+        let modeName: String? = run.mode == 1 ? "eco" : run.mode == 2 ? "normal" : nil
+        let navigationName: String? = run.navigation_mode == 1 ? "normal" : run.navigation_mode == 2 ? "extra care" : run.navigation_mode == 3 ? "deep" : nil
+        let timing = Timing(start: run.start_at, end: run.end_at, charging: run.time_in_suspended_cleaning, error: run.time_in_error, pause: run.time_in_pause)
+        self.init(id: envelope.id, robot: envelope.robot, floorplan: envelope.persistent_map, persistent_rank_uuid: nil,
+                  started_by: run.launched_from, battery_consumed: used, cleaning_complete: status == "done", timing: timing,
+                  runs: [Pass(timing: timing, track_uuid: nil, state: status.isEmpty ? nil : status,
+                              stats: Pass.Stats(area: run.cleaned_area, pickup_count: run.picked_up_count),
+                              settings: Pass.Settings(mode: modeName, navigation_mode: navigationName), autonomous_dock: run.is_docked)])
+    }
+}
+
+extension CleaningRecord {
+    public static func gen3Sessions(_ data: Data, robot: String) throws -> [CleaningRecord] {
+        let runs = try JSONDecoder().decode([Gen3RunEnvelope].self, from: data)
+        return sessions(runs.map { CleaningRecord(gen3: $0) }, robot: robot)
+    }
+}
+
 extension VacuulaAPI {
     public func cleaningHistory(_ robot: Robot) async throws -> [CleaningRecord] {
+        let payload = try await data(["robot", robot.id, "runs"])
+        if robot.type == "neato.gen3" { return try CleaningRecord.gen3Sessions(payload, robot: robot.id) }
         guard robot.type == "neato.gen4" else { throw ClientError.message("Cleaning history is currently available for Gen4 robots.") }
-        return CleaningRecord.sessions(try JSONDecoder().decode([CleaningRecord].self, from: await data(["robot", robot.id, "runs"])), robot: robot.id)
+        return CleaningRecord.sessions(try JSONDecoder().decode([CleaningRecord].self, from: payload), robot: robot.id)
     }
 }
 

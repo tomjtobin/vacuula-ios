@@ -58,6 +58,15 @@ public struct RobotState: Sendable {
     public let charging: Bool
     public let commands: Set<RobotAction>
     public let errors: [String]
+    public init(state: String, action: String, battery: Int?, docked: Bool, charging: Bool, commands: Set<RobotAction>, errors: [String]) {
+        self.state = state
+        self.action = action
+        self.battery = battery
+        self.docked = docked
+        self.charging = charging
+        self.commands = commands
+        self.errors = errors
+    }
     public var issues: [RobotIssue] { errors.reduce(into: [RobotIssue]()) { items, code in
         if !code.isEmpty && !items.contains(where: { $0.code == code }) { items.append(RobotIssue(code: code)) }
     } }
@@ -100,6 +109,7 @@ public struct RobotState: Sendable {
         let keys: [(RobotAction, String)] = [(.start, "start"), (.pause, "pause"), (.resume, "resume"), (.stop, gen4 ? "cancel" : "stop"), (.returnToBase, gen4 ? "return_to_base" : "goToBase")]
         var errors = (root["errors"] as? [[String: Any]] ?? []).compactMap { $0["code"] as? String }
         if !gen4, let error = root["error"] as? String, !error.isEmpty, error != "none" { errors.append(error) }
+        if !gen4, let alert = root["alert"] as? String, !alert.isEmpty, alert != "none", !errors.contains(alert) { errors.append(alert) }
         return RobotState(state: state, action: action, battery: (details["charge"] as? Int).map { min(100, max(0, $0)) },
                           docked: details[gen4 ? "is_docked" : "isDocked"] as? Bool ?? false,
                           charging: details[gen4 ? "is_charging" : "isCharging"] as? Bool ?? false,
@@ -112,20 +122,8 @@ public struct RobotIssue: Equatable, Identifiable, Sendable {
     public let code: String
     public var id: String { code }
     public init(code: String) { self.code = code }
-    public var title: String {
-        switch code {
-        case "dustbin_missing": return "Dirt bin missing"
-        case "picked_up": return "Robot lifted"
-        default: return code.replacingOccurrences(of: "_", with: " ").capitalized
-        }
-    }
-    public var detail: String {
-        switch code {
-        case "dustbin_missing": return "Put the dirt bin back in securely before resuming cleaning."
-        case "picked_up": return "Place the robot on the floor before resuming cleaning."
-        default: return "Check the robot before continuing."
-        }
-    }
+    public var title: String { RobotEventCopy.issue(code: code).title }
+    public var detail: String { RobotEventCopy.issue(code: code).detail }
 }
 
 public enum RobotAction: String, Sendable, CaseIterable { case start, pause, resume, stop, returnToBase }
@@ -168,6 +166,10 @@ public struct FloorMap: Decodable, Identifiable, Sendable {
     public let enabled: Bool?
     public var displayName: String { name == "(unnamed)" || name.isEmpty ? "Floor map" : name }
     public func canClean(generation: String) -> Bool { generation == "neato.gen4" ? promoted == true : enabled == true }
+    /// The floor the robot can clean now: the promoted Gen4 map, or the enabled Gen3 map.
+    public static func active(in maps: [FloorMap], generation: String) -> FloorMap? {
+        maps.first { $0.canClean(generation: generation) }
+    }
 }
 public struct Boundary: Decodable, Identifiable, Sendable {
     public let id: String
@@ -178,6 +180,27 @@ public struct Boundary: Decodable, Identifiable, Sendable {
     public let vertices: [[Double]]
     public let enabled: Bool?
     public var isRoom: Bool { type == "polygon" && function == "cleaning" && enabled == true && vertices.count >= 3 && vertices.allSatisfy { $0.count == 2 && $0.allSatisfy { $0.isFinite && (0...1).contains($0) } } }
+    /// Gen3 `getMapBoundaries` returns polygons without a Gen4 `function`. Polylines are no-go lines.
+    public static func decodeGen3Command(_ data: Data) throws -> [Boundary] {
+        struct Envelope: Decodable {
+            struct Body: Decodable { let boundaries: [Item]? }
+            struct Item: Decodable {
+                let id: String
+                let name: String?
+                let color: String?
+                let type: String
+                let function: String?
+                let vertices: [[Double]]
+                let enabled: Bool?
+            }
+            let data: Body
+        }
+        let items = try JSONDecoder().decode(Envelope.self, from: data).data.boundaries ?? []
+        return items.map { item in
+            let function = item.function ?? (item.type == "polyline" ? "nogo" : "cleaning")
+            return Boundary(id: item.id, name: item.name ?? "", color: item.color, type: item.type, function: function, vertices: item.vertices, enabled: item.enabled ?? true)
+        }
+    }
 }
 public struct MapRaster: Decodable, Sendable {
     public let width: Int
