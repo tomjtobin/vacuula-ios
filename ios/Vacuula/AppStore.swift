@@ -20,6 +20,8 @@ final class AppStore: ObservableObject {
     @Published var selectedID: String?
     @Published var state: RobotState?
     @Published var observedAt: Date?
+    /// False while `state` is the last session’s status, shown before the robot answers.
+    @Published var stateConfirmed = true
     @Published var maps = [FloorMap]()
     @Published var roomBoundaries = [Boundary]()
     @Published var roomsReady = false
@@ -88,7 +90,7 @@ final class AppStore: ObservableObject {
     }
     var cleanableRooms: [Boundary] { roomBoundaries.filter(\.isRoom) }
     var api: VacuulaAPI? { demo ? nil : server.map { VacuulaAPI(origin: $0.origin) } }
-    var isFresh: Bool { observedAt.map { Date().timeIntervalSince($0) < 60 } ?? false }
+    var isFresh: Bool { stateConfirmed && (observedAt.map { Date().timeIntervalSince($0) < 60 } ?? false) }
     var canControl: Bool { isActive && !demo && !readOnly && !requiresReconciliation && robot?.connected == true && robot?.supported == true && isFresh && pending == nil && !refreshing }
     var saved: ServerIdentity? {
         guard let data = defaults.data(forKey: "server") else { return nil }
@@ -191,7 +193,14 @@ final class AppStore: ObservableObject {
     func loadSchedule() {
         guard scheduleReadTask == nil, !scheduleLoading else { return }
         let token = robotSession
-        scheduleReadTask = Task { await refreshSchedule(); if token == robotSession { scheduleReadTask = nil } }
+        scheduleReadTask = Task {
+            defer { if token == robotSession { scheduleReadTask = nil } }
+            while !Task.isCancelled, token == robotSession, refreshing {
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            guard !Task.isCancelled, token == robotSession else { return }
+            await refreshSchedule()
+        }
     }
     func refreshSchedule() async {
         if demo {
@@ -309,6 +318,7 @@ final class AppStore: ObservableObject {
         let ids = defaults.data(forKey: activityReadKey).flatMap { try? JSONDecoder().decode([Int64].self, from: $0) } ?? []
         activity = ActivityTimeline(readIDs: Set(ids))
         activityLoaded = false; activityLoading = false; activityError = nil; nextActivityCursor = nil
+        activityBaseline = nil
     }
     func markActivityRead(_ id: Int64? = nil) {
         if let id, activity.readIDs.contains(id) || !activity.items.contains(where: { $0.id == id }) { return }
@@ -331,7 +341,12 @@ final class AppStore: ObservableObject {
             activityLoaded = true; activityError = nil
         } catch {
             if token == robotSession, !Task.isCancelled {
-                activityError = "Activity couldn’t be refreshed. Check the server connection and try again."
+                if Self.missingActivityHistory(error) {
+                    activityLoaded = true
+                    activityError = nil
+                } else {
+                    activityError = "Activity couldn’t be refreshed. Check the server connection and try again."
+                }
             }
         }
     }
@@ -415,7 +430,7 @@ final class AppStore: ObservableObject {
         } catch is CancellationError { }
         catch { connectionMessage = error.localizedDescription; connection = .failed }
     }
-    /// Tries the remembered home service or a short local search, then the saved home address, then VPN.
+    /// Tries the last known home address immediately, then a Bonjour refresh if that address fails, then VPN.
     private func connectSavedRoutes() async {
         guard !demo, !Task.isCancelled else { return }
         connection = .searching
@@ -424,19 +439,35 @@ final class AppStore: ObservableObject {
         routeErrors = [:]
         var errors: [SavedServerAddresses.Kind: String] = [:]
         var tried = Set<String>()
-        if let identity = storedHomeIdentity, identity.serviceName != nil {
-            let resolved = (try? await discovery.remembered(identity)) ?? identity
+        let remembered = storedHomeIdentity
+        let plan = ConnectionPlan.make(addresses: savedAddresses, rememberedHome: remembered?.origin)
+        if let message = plan.homeError { errors[.home] = message }
+        let resolve: Task<ServerIdentity?, Never>? = {
+            guard let remembered, remembered.serviceName != nil else { return nil }
+            return Task { try? await discovery.remembered(remembered) }
+        }()
+        if !plan.home.isEmpty, let origin = await firstReachable(plan.home) {
+            if Task.isCancelled { resolve?.cancel(); return }
+            if await connect(homeIdentity(origin, remembered: remembered), route: .home) {
+                if let resolved = await resolve?.value { saveNumericHome(resolved, remembered: remembered) }
+                return
+            }
+            tried.insert(origin.absoluteString)
+            errors[.home] = connectionMessage ?? "The home network didn’t answer."
+        } else if !plan.home.isEmpty {
+            plan.home.forEach { tried.insert($0.absoluteString) }
+            if errors[.home] == nil { errors[.home] = "The home network didn’t answer." }
+        }
+        if let resolved = await resolve?.value, !tried.contains(resolved.origin.absoluteString) {
             if Task.isCancelled { return }
+            connectionDetail = "Trying your home network."
             if await connect(resolved, route: .home) { return }
             tried.insert(resolved.origin.absoluteString)
-            if resolved.origin.absoluteString != identity.origin.absoluteString {
-                if await connect(identity, route: .home) { return }
-                tried.insert(identity.origin.absoluteString)
-            }
             errors[.home] = connectionMessage ?? "The home network didn’t answer."
-        } else {
+        }
+        if plan.home.isEmpty, remembered == nil {
             do {
-                let found = try await discovery.scan(startupAttempts: 15, browse: .seconds(2))
+                let found = try await discovery.scan(startupAttempts: 15, browse: .seconds(1))
                 if Task.isCancelled { return }
                 var valid = [ServerIdentity]()
                 for candidate in found {
@@ -458,15 +489,7 @@ final class AppStore: ObservableObject {
             } catch is CancellationError { return }
             catch { errors[.home] = error.localizedDescription }
         }
-        let plan = ConnectionPlan.make(addresses: savedAddresses)
-        if let message = plan.homeError { errors[.home] = message }
-        if let origin = plan.home.first, !tried.contains(origin.absoluteString) {
-            connection = .searching
-            connectionDetail = "Trying your home network."
-            let target = ServerIdentity(origin: origin, name: origin.host ?? "Vacuula Server")
-            if await connect(target, route: .home) { return }
-            errors[.home] = connectionMessage ?? "The home network didn’t answer."
-        } else if errors[.home] == nil {
+        if errors[.home] == nil {
             errors[.home] = "No Vacuula server answered on the home network."
         }
         if let message = plan.vpnError {
@@ -506,6 +529,52 @@ final class AppStore: ObservableObject {
         if await connect(target, route: .vpn) { return true }
         routeErrors[.vpn] = connectionMessage ?? "The VPN address didn’t answer."
         return false
+    }
+    private func homeIdentity(_ origin: URL, remembered: ServerIdentity?) -> ServerIdentity {
+        let same = remembered?.origin.absoluteString == origin.absoluteString
+        return ServerIdentity(origin: origin,
+                              name: (same ? remembered?.name : nil) ?? origin.host ?? "Vacuula Server",
+                              serviceName: remembered?.serviceName,
+                              serviceType: remembered?.serviceType,
+                              serviceDomain: remembered?.serviceDomain)
+    }
+    /// Keeps a numeric address for the next launch. The session that just connected stays on the address that answered.
+    private func saveNumericHome(_ resolved: ServerIdentity, remembered: ServerIdentity?) {
+        guard connection == .connected, activeRoute == .home, let host = resolved.origin.host, Self.isIPv4(host) else { return }
+        var updated = resolved
+        updated.name = remembered?.name ?? updated.name
+        updated.serviceName = remembered?.serviceName ?? resolved.serviceName
+        updated.serviceType = remembered?.serviceType ?? resolved.serviceType
+        updated.serviceDomain = remembered?.serviceDomain ?? resolved.serviceDomain
+        guard let data = try? JSONEncoder().encode(updated) else { return }
+        defaults.set(data, forKey: "server")
+        defaults.set(data, forKey: homeServerKey)
+    }
+    private static func isIPv4(_ host: String) -> Bool {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        return parts.allSatisfy { part in Int(part).map { (0...255).contains($0) } ?? false }
+    }
+    private func firstReachable(_ origins: [URL]) async -> URL? {
+        var seen = Set<String>()
+        let unique = origins.filter { seen.insert($0.absoluteString).inserted }
+        guard let first = unique.first else { return nil }
+        if unique.count == 1 {
+            do { _ = try await VacuulaAPI(origin: first).server(); return first }
+            catch { return nil }
+        }
+        return await withTaskGroup(of: URL?.self) { group in
+            for origin in unique {
+                group.addTask {
+                    do { _ = try await VacuulaAPI(origin: origin).server(); return origin }
+                    catch { return nil }
+                }
+            }
+            for await found in group {
+                if let found { group.cancelAll(); return found }
+            }
+            return nil
+        }
     }
     private var storedHomeIdentity: ServerIdentity? {
         if let data = defaults.data(forKey: homeServerKey),
@@ -580,10 +649,11 @@ final class AppStore: ObservableObject {
     func select(_ id: String) {
         guard !demo, pending == nil else { return }
         robotTask?.cancel(); commandTask?.cancel(); refreshTask?.cancel()
-        selectedID = id; robotSession = UUID(); state = nil; observedAt = nil; maps = []; notice = nil; requiresReconciliation = false
+        selectedID = id; robotSession = UUID(); state = nil; observedAt = nil; stateConfirmed = true; maps = []; notice = nil; requiresReconciliation = false
         roomBoundaries = []; roomsReady = false; roomsError = nil
         resetActivity(); resetSchedule()
-        refreshing = false
+        restoreStatus(robotID: id)
+        refreshing = true
         defaults.set(id, forKey: selectionKey)
         let token = robotSession
         refreshTask = Task { await refresh(); if token == robotSession { startRobotStream() } }
@@ -617,14 +687,16 @@ final class AppStore: ObservableObject {
         do {
             let value = try await api.state(robot)
             guard token == robotSession, !Task.isCancelled else { return }
-            state = value; observedAt = Date(); requiresReconciliation = false
+            receiveState(value, token: token); requiresReconciliation = false
+            refreshing = false
             do {
                 let floors = try await api.maps(robot)
                 guard token == robotSession, !Task.isCancelled else { return }
                 maps = floors
                 await loadActiveRooms(floors, robot: robot, api: api, token: token)
             } catch { if token == robotSession { notice = "Status updated. Maps couldn’t be refreshed: \(error.localizedDescription)"; roomsReady = true } }
-        } catch { if token == robotSession, !Task.isCancelled { observedAt = nil; notice = error.localizedDescription } }
+        } catch { if token == robotSession, !Task.isCancelled { if stateConfirmed { observedAt = nil }; notice = error.localizedDescription } }
+        if token == robotSession { Task { await refreshHistory() } }
     }
     private func loadActiveRooms(_ floors: [FloorMap], robot: Robot, api: VacuulaAPI, token: UUID) async {
         guard let floor = FloorMap.active(in: floors, generation: robot.type) else {
@@ -664,7 +736,7 @@ final class AppStore: ObservableObject {
             do {
                 let fresh = try await api.state(robot)
                 try assertCurrent(token)
-                state = fresh; observedAt = Date()
+                receiveState(fresh, token: token)
                 if action == .returnToBase {
                     if fresh.docked { notice = "The robot is already on the base."; return }
                     if !fresh.commands.contains(.returnToBase) {
@@ -771,7 +843,7 @@ final class AppStore: ObservableObject {
             try assertCurrent(token)
             let value = try await api.state(robot)
             try assertCurrent(token)
-            state = value; observedAt = Date()
+            receiveState(value, token: token)
             if predicate(value) { return }
             try await Task.sleep(for: .seconds(2))
         }
@@ -833,9 +905,52 @@ final class AppStore: ObservableObject {
             }
         }
     }
+    private struct StatusSnapshot: Codable {
+        var state: String
+        var action: String
+        var battery: Int?
+        var docked: Bool
+        var charging: Bool
+        var commands: [String]
+        var errors: [String]
+        var at: Date
+    }
+    private func statusKey(_ robotID: String) -> String? {
+        guard let origin = server?.origin.absoluteString else { return nil }
+        return "robot-status:" + origin + ":" + robotID
+    }
+    private func rememberStatus(_ value: RobotState, robotID: String) {
+        guard !demo, let key = statusKey(robotID) else { return }
+        let snapshot = StatusSnapshot(state: value.state, action: value.action, battery: value.battery, docked: value.docked, charging: value.charging, commands: value.commands.map(\.rawValue), errors: value.errors, at: Date())
+        if let data = try? JSONEncoder().encode(snapshot) { defaults.set(data, forKey: key) }
+    }
+    private func restoreStatus(robotID: String) {
+        guard !demo, let key = statusKey(robotID),
+              let data = defaults.data(forKey: key),
+              let snapshot = try? JSONDecoder().decode(StatusSnapshot.self, from: data) else { return }
+        state = RobotState(state: snapshot.state, action: snapshot.action, battery: snapshot.battery, docked: snapshot.docked, charging: snapshot.charging,
+                           commands: Set(snapshot.commands.compactMap(RobotAction.init(rawValue:))), errors: snapshot.errors)
+        observedAt = snapshot.at
+        stateConfirmed = false
+    }
+    private static func missingActivityHistory(_ error: Error) -> Bool {
+        if error is DecodingError { return true }
+        let text = error.localizedDescription
+        return text.contains("(404)") || text.localizedCaseInsensitiveContains("not found")
+    }
+    private var activityBaseline: RobotState?
+    private var localActivityID = Int64(Date().timeIntervalSince1970 * 1000)
     private func receiveState(_ value: RobotState, token: UUID) {
         guard token == robotSession else { return }
-        state = value; observedAt = Date()
+        if let previous = activityBaseline, let code = ObservedActivity.code(from: previous, to: value), let robot = selectedID {
+            localActivityID += 1
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime]
+            receiveNotification(RobotNotification(id: localActivityID, robot: robot, messageCode: code, receivedAt: formatter.string(from: Date())), token: token)
+        }
+        activityBaseline = value
+        state = value; observedAt = Date(); stateConfirmed = true
+        if let robot = selectedID { rememberStatus(value, robotID: robot) }
     }
     func tick() async {
         guard isActive, connection == .connected, !demo, pending == nil, !refreshing else { return }

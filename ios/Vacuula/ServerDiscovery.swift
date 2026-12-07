@@ -81,13 +81,28 @@ final class ServerDiscovery: NSObject, @preconcurrency NetServiceDelegate {
     }
     func netServiceDidResolveAddress(_ sender: NetService) {
         guard services[sender.name + sender.type + sender.domain] === sender else { return }
-        guard let host = sender.hostName, sender.port > 0 else { return }
+        let named = sender.hostName.map { $0.hasSuffix(".") ? String($0.dropLast()) : $0 }
+        guard let host = Self.numericIPv4(sender) ?? named, sender.port > 0 else { return }
         var parts = URLComponents(); parts.scheme = "http"
-        parts.host = host.hasSuffix(".") ? String(host.dropLast()) : host
+        parts.host = host
         parts.port = sender.port
         guard let url = parts.url else { return }
         resolved[sender.name + sender.type + sender.domain] = ServerIdentity(origin: url, name: sender.name,
             serviceName: sender.name, serviceType: sender.type, serviceDomain: sender.domain)
+    }
+    private static func numericIPv4(_ service: NetService) -> String? {
+        for data in service.addresses ?? [] {
+            let address = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> String? in
+                guard let sockaddr = raw.baseAddress?.assumingMemoryBound(to: sockaddr.self),
+                      sockaddr.pointee.sa_family == sa_family_t(AF_INET) else { return nil }
+                var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                guard getnameinfo(sockaddr, socklen_t(data.count), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 else { return nil }
+                let text = String(cString: host)
+                return text.isEmpty ? nil : text
+            }
+            if let address { return address }
+        }
+        return nil
     }
     func stop() {
         browser?.browseResultsChangedHandler = nil; browser?.stateUpdateHandler = nil

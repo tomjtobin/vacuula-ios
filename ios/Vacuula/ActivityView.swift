@@ -18,7 +18,7 @@ struct ActivityView: View {
                         ContentUnavailableView("Activity unavailable", systemImage: "wifi.exclamationmark", description: Text(error))
                         Button("Try again") { Task { await store.refreshActivity() } }
                     } else {
-                        ContentUnavailableView("No activity yet", systemImage: "bell", description: Text("Scheduled cleans and robot alerts will appear here."))
+                        ContentUnavailableView("No activity yet", systemImage: "bell", description: Text("Start, finish, battery and problems show up here while Vacuula is connected."))
                             .accessibilityIdentifier("activity-empty")
                     }
                 } else {
@@ -27,7 +27,7 @@ struct ActivityView: View {
                         .accessibilityIdentifier("activity-unread-count")
                 }
             } footer: {
-                Text("Past events. Times are recorded by the server.")
+                Text("Events received while Vacuula is connected.")
             }
 
             if !store.activity.items.isEmpty {

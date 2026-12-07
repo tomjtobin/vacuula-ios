@@ -89,7 +89,7 @@ struct RecentRunsSection: View {
     var body: some View {
         if store.robot?.type == "neato.gen4" || store.robot?.type == "neato.gen3" {
             Section {
-                if store.historyLoading && !store.historyLoaded { ProgressView("Loading previous cleans…") }
+                if !store.historyLoaded && store.historyError == nil { ProgressView("Loading previous cleans…") }
                 else if let error = store.historyError {
                     Text(error).font(.subheadline).foregroundStyle(.secondary)
                     Button("Try again") { Task { await store.refreshHistory() } }

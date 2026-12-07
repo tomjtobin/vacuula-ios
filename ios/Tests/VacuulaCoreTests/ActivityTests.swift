@@ -77,6 +77,20 @@ struct ActivityTests {
         restored.markRead(2)
         #expect(restored.unreadCount == 0)
     }
+    @Test func liveStatusChangesBecomeReadableEvents() {
+        let idle = RobotState(state: "idle", action: "invalid", battery: 80, docked: true, charging: true, commands: [], errors: [])
+        let cleaning = RobotState(state: "busy", action: "cleaning", battery: 70, docked: false, charging: false, commands: [], errors: [])
+        let docking = RobotState(state: "busy", action: "docking", battery: 40, docked: false, charging: false, commands: [], errors: [])
+        let paused = RobotState(state: "paused", action: "cleaning", battery: 60, docked: false, charging: false, commands: [], errors: [])
+        let stuck = RobotState(state: "error", action: "cleaning", battery: 40, docked: false, charging: false, commands: [], errors: ["maint_brush_stuck"])
+        #expect(ObservedActivity.code(from: idle, to: cleaning) == "cleaning_started")
+        #expect(ObservedActivity.code(from: cleaning, to: docking) == "returning_to_base")
+        #expect(ObservedActivity.code(from: docking, to: idle) == "clean_done")
+        #expect(ObservedActivity.code(from: paused, to: idle) == "clean_done")
+        #expect(ObservedActivity.code(from: cleaning, to: stuck) == "maint_brush_stuck")
+        #expect(RobotEventCopy.activity(code: "cleaning_started", room: nil).title == "Cleaning started")
+        #expect(RobotEventCopy.activity(code: "returning_to_base", room: nil).title == "Returning to base")
+    }
     @Test func reconnectHistoryDoesNotBecomeASystemNotice() {
         let recent = RobotNotification(id: 4, robot: "robot-a", messageCode: "clean_done", receivedAt: ISO8601DateFormatter().string(from: Date()))
         #expect(SystemEventNotice.live(item: recent, wasNew: true, historyReady: true)?.title == "Cleaning finished")

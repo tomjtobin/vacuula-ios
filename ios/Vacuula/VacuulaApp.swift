@@ -235,6 +235,8 @@ struct RobotView: View {
                                 if let pending = store.pending {
                                     ProgressView(pending).font(.subheadline)
                                         .accessibilityIdentifier(store.startingRoomName == nil ? "robot-pending" : "starting-room")
+                                } else if robot.connected && store.refreshing && !store.isFresh {
+                                    Text("Checking status").font(.footnote).foregroundStyle(.secondary)
                                 } else if robot.connected && !store.isFresh {
                                     Label("Refresh to check the latest status", systemImage: "arrow.clockwise")
                                         .font(.footnote).foregroundStyle(.secondary)
@@ -264,12 +266,15 @@ struct RobotView: View {
                                     }
                                 }
                                 if state.commands.contains(.stop) {
-                                    Button(role: .destructive) { store.perform(.stop) } label: { Label("Stop cleaning", systemImage: "stop.fill").frame(maxWidth: .infinity, minHeight: 44) }
-                                        .buttonStyle(.bordered).disabled(!store.canControl)
+                                    CleaningActionButton(title: "Stop cleaning", symbol: "stop.fill", kind: .quiet, role: .destructive, enabled: store.canControl) {
+                                        store.perform(.stop)
+                                    }
                                 }
                                 if !state.docked {
-                                    Button { store.perform(.returnToBase) } label: { Label("Return to base", systemImage: "house.fill").frame(maxWidth: .infinity, minHeight: 44) }
-                                        .buttonStyle(.bordered).disabled(!store.canControl || !(state.commands.contains(.returnToBase) || state.commands.contains(.pause)))
+                                    CleaningActionButton(title: "Return to base", symbol: "house.fill", kind: .quiet,
+                                                         enabled: store.canControl && (state.commands.contains(.returnToBase) || state.commands.contains(.pause))) {
+                                        store.perform(.returnToBase)
+                                    }
                                 }
                             }
                         } footer: {
@@ -309,20 +314,9 @@ struct RobotView: View {
         }
         .navigationTitle(store.robot?.name.hasPrefix("gen4-") == true ? "Vacuula" : store.robot?.name ?? "Robot")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { Task { await store.refreshHistory() } }
-        .onChange(of: store.selectedID) { _, _ in Task { await store.refreshHistory() } }
         .refreshable { await store.refreshInventory(); await store.refresh(); await store.refreshHistory() }
         .sheet(isPresented: $choosingClean) { StartCleaningSheet() }
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
-                if let route = store.activeRoute, !store.demo {
-                    Text(route == .home ? "Home" : "VPN")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel(route == .home ? "Connected at home" : "Connected over VPN")
-                        .accessibilityIdentifier("connection-route")
-                }
-            }
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button { store.openActivity() } label: {
                     Image(systemName: store.activity.unreadCount > 0 ? "bell.badge" : "bell")
@@ -344,22 +338,41 @@ struct RobotView: View {
 
 /// Give the symbol and title the same contrast in enabled and disabled states.
 struct CleaningActionButton: View {
+    enum Kind { case prominent, quiet }
     let title: String
     let symbol: String
+    var kind: Kind = .prominent
+    var role: ButtonRole? = nil
     let enabled: Bool
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
-            Label(title, systemImage: symbol)
-                .labelStyle(.titleAndIcon)
-                .foregroundStyle(enabled ? Color.white : Color.secondary)
-                .frame(maxWidth: .infinity, minHeight: 44)
+        Group {
+            if kind == .prominent {
+                control.buttonStyle(.borderedProminent)
+            } else {
+                control.buttonStyle(.bordered)
+            }
         }
-        .buttonStyle(.borderedProminent)
         .controlSize(.regular)
         .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.45)
     }
+    private var control: some View {
+        Button(role: role, action: action) {
+            Label(title, systemImage: symbol)
+                .labelStyle(.titleAndIcon)
+                .foregroundStyle(labelColor)
+                .frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .tint(enabled ? tint : Color.secondary)
+    }
+    private var labelColor: Color {
+        guard enabled else { return .secondary }
+        if kind == .quiet, role == .destructive { return .red }
+        return kind == .prominent ? .white : .primary
+    }
+    private var tint: Color { role == .destructive ? .red : .teal }
 }
 
 struct RobotArtwork: View {

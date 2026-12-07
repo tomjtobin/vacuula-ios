@@ -89,6 +89,8 @@ public enum RobotEventCopy {
     private static let catalog: [String: Copy] = [
         "routine_cleaning_start": .init(title: "Scheduled clean started", detail: "The robot started its scheduled clean.", attention: false, symbol: "calendar.badge.clock"),
         "sched_reminder": .init(title: "Scheduled clean is about to start", detail: "A saved time is about to begin.", attention: false, symbol: "calendar.badge.clock"),
+        "cleaning_started": .init(title: "Cleaning started", detail: "The robot started cleaning.", attention: false, symbol: "play.circle"),
+        "returning_to_base": .init(title: "Returning to base", detail: "The robot is going back to its base.", attention: false, symbol: "house"),
         "clean_done": .init(title: "Cleaning finished", detail: "The robot finished this clean.", attention: false, symbol: "checkmark.circle"),
         "routine_cleaning_start_offbase_error": .init(title: "Scheduled clean couldn’t start", detail: "The robot was off its base. Place it on the base before the next scheduled clean.", attention: true, symbol: "calendar.badge.exclamationmark"),
         "routine_cleaning_start_low_battery_error": .init(title: "Scheduled clean couldn’t start", detail: "The battery was too low. Let the robot charge on its base.", attention: true, symbol: "battery.25percent"),
@@ -112,6 +114,20 @@ public enum RobotEventCopy {
         "dustbin_missing": .init(title: "Dirt bin missing", detail: "Put the dirt bin back in.", attention: true, symbol: "trash"),
         "gen_picked_up": .init(title: "Robot was lifted", detail: "Put the robot back on the floor.", attention: true, symbol: "arrow.up"),
     ]
+}
+
+/// One meaningful change in the live robot status. The first status after connecting is a baseline and produces nothing.
+public enum ObservedActivity {
+    public static func code(from previous: RobotState, to current: RobotState) -> String? {
+        if let code = current.primaryIssue?.code, code != previous.primaryIssue?.code { return code }
+        if current.state == "error" { return nil }
+        if previous.state != "busy", current.state == "busy", current.action == "cleaning" { return "cleaning_started" }
+        if previous.action != "docking", current.action == "docking" { return "returning_to_base" }
+        let wasWorking = previous.state == "busy" || previous.state == "paused"
+        let stillWorking = current.state == "busy" || current.state == "paused"
+        if wasWorking, !stillWorking, current.action != "docking" { return "clean_done" }
+        return nil
+    }
 }
 
 /// A Notification Center item for one new live event. History loaded on reconnect does not produce one.

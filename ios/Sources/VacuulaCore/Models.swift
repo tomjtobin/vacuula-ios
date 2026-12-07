@@ -58,6 +58,15 @@ public struct RobotState: Sendable {
     public let charging: Bool
     public let commands: Set<RobotAction>
     public let errors: [String]
+    public init(state: String, action: String, battery: Int?, docked: Bool, charging: Bool, commands: Set<RobotAction>, errors: [String]) {
+        self.state = state
+        self.action = action
+        self.battery = battery
+        self.docked = docked
+        self.charging = charging
+        self.commands = commands
+        self.errors = errors
+    }
     public var issues: [RobotIssue] { errors.reduce(into: [RobotIssue]()) { items, code in
         if !code.isEmpty && !items.contains(where: { $0.code == code }) { items.append(RobotIssue(code: code)) }
     } }
